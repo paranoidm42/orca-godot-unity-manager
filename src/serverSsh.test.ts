@@ -149,7 +149,7 @@ test('windows fallback via powershell', async () => {
 test('browse posix parses entries sorted with projects first, skips dot names', async () => {
   const { home, cleanup } = makeHome();
   try {
-    const stdout = ['/srv/games', 'N', 'P:game', 'D:aaa', 'D:.hidden', 'P:zgame', 'D:bbb'].join('\n');
+    const stdout = ['/srv/games', 'N', 'P:game', 'D:aaa', 'D:.hidden', 'P:zgame', 'D:bbb', 'U:unitygame'].join('\n');
     const { exec, calls } = fakeExec(() => ({ code: 0, stdout }));
     const s = createServerSsh(deps(exec, home));
     const r = await s.browse({ target: 'user@host', os: 'posix' });
@@ -158,10 +158,12 @@ test('browse posix parses entries sorted with projects first, skips dot names', 
     assert.equal(r.parent, '/srv');
     assert.equal(r.isProject, false);
     const names = r.entries.map((e) => e.name);
-    assert.deepEqual(names, ['game', 'zgame', 'aaa', 'bbb']);
+    assert.deepEqual(names, ['game', 'unitygame', 'zgame', 'aaa', 'bbb']);
+    assert.equal(r.entries[1].engine, 'unity');
+    assert.equal(r.entries[1].isProject, true);
     assert.equal(r.entries[0].isProject, true);
     assert.equal(r.entries[0].path, '/srv/games/game');
-    assert.equal(r.entries[2].isProject, false);
+    assert.equal(r.entries[3].isProject, false);
     assert.equal(calls.length, 1);
   } finally {
     cleanup();

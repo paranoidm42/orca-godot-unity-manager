@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { createServer } from 'node:http'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -15,7 +15,6 @@ import {
   setGodotProcessLister,
   setGodotRunner,
   stripAnsi,
-  gdUnitArgs,
   getSummary,
   MAX_COMMAND_OUTPUT_CHARS,
   MAX_SCREENSHOT_BYTES,
@@ -23,26 +22,32 @@ import {
   apkInstallArgs,
   godotExportArgs,
   parseAdbDevices,
-  parseGitWorktrees,
   resolveAndroidDevice,
   resolveGodotExecutable,
   reserveOutputSlot,
   run,
   SCREENSHOT_TIMEOUT_MS,
-  shellQuote,
-  stopOwnedTunnel,
-  testSshConnection,
-  trackOwnedTunnel,
-  validateRemoteBinary,
-  validateRemoteTarget
 } from './worker'
 import { appendFpsSample, parseGodotPerfFps, shouldSampleFps } from './performance'
+import { createImportCache } from './importCache'
 import { parseExportPresetNames, readExportPresetNames, resolveStaticPath, serveWeb, startStaticServer, stopWeb, webServerUrl } from './web'
 const WEB_DIR = join('build', 'web') // default Web output folder (project setting webOutputDir)
 
 const TEST_APPDATA = mkdtempSync(join(tmpdir(), 'game-ops-appdata-'))
 process.env.GAME_OPS_APPDATA_OVERRIDE = TEST_APPDATA
 setGodotProcessLister(async () => '')
+
+test('unityPlayWindowSize: portrait orientation is 540x960, anything else 1280x720', () => {
+  const root = mkdtempSync(join(tmpdir(), 'unity-play-size-'))
+  try {
+    mkdirSync(join(root, 'ProjectSettings'), { recursive: true })
+    const write = (v: string) => writeFileSync(join(root, 'ProjectSettings', 'ProjectSettings.asset'), `%YAML 1.1\n  defaultScreenOrientation: ${v}\n`)
+    write('0'); assert.deepEqual(workerModule.unityPlayWindowSize(root), { width: 540, height: 960 })
+    write('1'); assert.deepEqual(workerModule.unityPlayWindowSize(root), { width: 540, height: 960 })
+    write('2'); assert.deepEqual(workerModule.unityPlayWindowSize(root), { width: 1280, height: 720 })
+    write('4'); assert.deepEqual(workerModule.unityPlayWindowSize(root), { width: 1280, height: 720 })
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
 
 test('parses Godot PERF FPS values and rejects malformed or negative samples', () => {
   assert.equal(parseGodotPerfFps('PERF fps=60.5'), 60.5)
@@ -185,45 +190,6 @@ test('caps screenshot bytes and elapsed time before encoding image data', async 
   assert.ok(timedOut.stderr.includes('Screenshot timed out after 250 ms.'))
 })
 
-test('deactivation leaves the tunnel running and stop ends only the registered one', async () => {
-  const unrelated = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
-  const waitForSpawn = (child: ReturnType<typeof spawn>) => new Promise<void>((resolve, reject) => {
-    child.once('spawn', resolve)
-    child.once('error', reject)
-  })
-  try {
-    await waitForSpawn(unrelated)
-    assert.equal(stopOwnedTunnel(), false)
-    assert.equal(unrelated.exitCode, null)
-
-    const ownedTunnel = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
-    await waitForSpawn(ownedTunnel)
-    trackOwnedTunnel(ownedTunnel)
-    const tunnelClosed = new Promise<void>((resolve) => ownedTunnel.once('close', () => resolve()))
-    await workerModule.deactivate()
-    assert.equal(ownedTunnel.exitCode ?? ownedTunnel.signalCode, null)
-    assert.equal(stopOwnedTunnel(), true)
-    await tunnelClosed
-    assert.equal(unrelated.exitCode, null)
-  } finally {
-    stopOwnedTunnel()
-    if (unrelated.exitCode === null && unrelated.signalCode === null) unrelated.kill()
-  }
-})
-
-test('gdUnit suite args target the selected suite without the forbidden -d option', () => {
-  const args = gdUnitArgs('C:\\games\\demo', 'tests/unit/sim')
-  assert.deepEqual(args, [
-    '--headless',
-    '--path',
-    'C:\\games\\demo',
-    '-s',
-    'res://addons/gdUnit4/runtest.gd',
-    '-a',
-    'res://tests/unit/sim'
-  ])
-  assert.equal(args.includes('-d'), false)
-})
 
 test('resolveGodotExecutable accepts only an existing configured path and never falls back to a personal default', () => {
   assert.equal(resolveGodotExecutable(''), '')
@@ -243,14 +209,7 @@ test('summarizes gdUnit passed, error, failure, and orphan counts', () => {
   )
 })
 
-test('parses worktree and adb device records, including an empty device list', () => {
-  assert.deepEqual(
-    parseGitWorktrees('worktree C:\\games\\main\nHEAD abc\nbranch refs/heads/main\n\nworktree C:\\games\\feature\nHEAD def\nbranch refs/heads/feature\n'),
-    [
-      { path: 'C:\\games\\main', branch: 'main' },
-      { path: 'C:\\games\\feature', branch: 'feature' }
-    ]
-  )
+test('parses adb device records, including an empty device list', () => {
   assert.deepEqual(parseAdbDevices('List of devices attached\nemulator-5554 device product:foo model:Pixel_8\nunauthorized unauthorized'), [
     { serial: 'emulator-5554', state: 'device', model: 'Pixel_8' },
     { serial: 'unauthorized', state: 'unauthorized', model: '' }
@@ -270,9 +229,6 @@ test('Android inspect tolerates an omitted request payload', async () => {
   const host = mockHost({
     settings: {
       adbPath: join(tmpdir(), 'missing-adb.exe'),
-      remoteDeviceTarget: '',
-      remoteAvdName: 'pixel_api35',
-      remoteEmulatorBinary: '',
       godotExecutable: '',
       defaultProjectRoot: '',
       packageName: '',
@@ -284,22 +240,12 @@ test('Android inspect tolerates an omitted request payload', async () => {
     const state = await worker.request('android.inspect', undefined)
     assert.equal(state.connected, false)
     assert.deepEqual(state.devices, [])
-    assert.equal(state.tunnelOwned, false)
-    assert.equal(state.remoteConfigured, false)
   } finally {
     await worker.deactivate()
   }
 })
 
-test('validates SSH targets and binaries and quotes shell values safely', () => {
-  assert.equal(shellQuote("O'Brien"), "'O'\\''Brien'")
-  assert.equal(validateRemoteTarget('user@host'), 'user@host')
-  assert.equal(validateRemoteTarget('-oProxyCommand=id'), null)
-  assert.equal(validateRemoteTarget('host; rm -rf /'), null)
-  assert.equal(validateRemoteBinary('~/Android/Sdk/emulator/emulator'), '~/Android/Sdk/emulator/emulator')
-  assert.equal(validateRemoteBinary('emu; id'), null)
-  assert.equal(validateRemoteBinary('../emu'), null)
-})
+
 
 test('startOwned cleans up a failed Godot launch and allows a retry', async () => {
   const root = mkdtempSync(join(tmpdir(), 'game-ops-spawn-'))
@@ -339,108 +285,21 @@ test('game.copyOutput rejects empty or whitespace-only text', async () => {
   }
 })
 
-test('android.avd rejects invalid remote binary and flag-like target before spawning SSH', async () => {
-  const binaryHost = mockHost({
-    settings: {
-      remoteDeviceTarget: 'user@host',
-      remoteAvdName: 'pixel_api35',
-      remoteEmulatorBinary: 'emu; id'
-    }
-  })
-  const binaryWorker = await mountWorker(workerModule, { host: binaryHost })
+
+
+
+
+test('work.cancellable lists the allowed names and work.cancel rejects everything else', async () => {
+  const host = mockHost()
+  const worker = await mountWorker(workerModule, { host })
   try {
-    const binaryResult = await binaryWorker.request('android.avd', { action: 'start' })
-    assert.equal(binaryResult.ok, false)
-    assert.ok(binaryResult.message.includes('valid remote emulator binary'))
+    const { names } = await worker.request('work.cancellable', undefined)
+    assert.deepEqual(names, ['android.build', 'android.buildAab', 'web.build', 'android.install', 'android.connect', 'android.pair', 'android.goWireless', 'phones.connect', 'phones.pair', 'hosts.scan', 'hosts.connect', 'server.connect', 'tools.detect', 'game.test'])
+    assert.equal((await worker.request('work.cancel', { name: 'save.restore' })).cancelled, false)
+    assert.equal((await worker.request('work.cancel', { name: 'mirror.sync' })).ok, false)
+    assert.equal((await worker.request('work.cancel', { name: 'android.build' })).cancelled, false)
   } finally {
-    await binaryWorker.deactivate()
-  }
-
-  const targetHost = mockHost({
-    settings: {
-      remoteDeviceTarget: '-oProxyCommand=id',
-      remoteAvdName: 'pixel_api35',
-      remoteEmulatorBinary: '~/Android/Sdk/emulator/emulator'
-    }
-  })
-  const targetWorker = await mountWorker(workerModule, { host: targetHost })
-  try {
-    const targetResult = await targetWorker.request('android.avd', { action: 'start' })
-    assert.equal(targetResult.ok, false)
-    assert.ok(targetResult.message.includes('valid remote target'))
-  } finally {
-    await targetWorker.deactivate()
-  }
-})
-
-
-
-
-
-function fakeSsh(result: { code: number; stdout: string; stderr: string }) {
-  const calls: string[][] = []
-  const runner = async (_cmd: string, args: string[]) => { calls.push(args); return result }
-  return { calls, runner }
-}
-
-test('SSH test runs a read-only BatchMode probe and reports key and binary status', async () => {
-  const success = fakeSsh({ code: 0, stdout: 'ok\nEMULATOR_OK\n', stderr: '' })
-  const successResult = await testSshConnection(
-    { remoteDeviceTarget: 'dev@10.0.0.5', remoteEmulatorBinary: '~/Android/Sdk/emulator/emulator' },
-    success.runner
-  )
-  assert.equal(successResult.ok, true)
-  assert.equal(successResult.reachable, true)
-  assert.equal(successResult.binaryFound, true)
-  assert.equal(success.calls.length, 1)
-  assert.ok(success.calls[0].includes('BatchMode=yes'))
-  assert.ok(success.calls[0].includes('ConnectTimeout=5'))
-  assert.equal(success.calls[0].indexOf('--') + 1, success.calls[0].indexOf('dev@10.0.0.5'))
-  const command = success.calls[0][success.calls[0].length - 1]
-  assert.ok(/^echo ok; if test -x /.test(command))
-  assert.ok(command.includes('EMULATOR_MISSING'))
-
-  const missing = fakeSsh({ code: 0, stdout: 'ok\nEMULATOR_MISSING\n', stderr: '' })
-  const missingResult = await testSshConnection(
-    { remoteDeviceTarget: 'dev@10.0.0.5', remoteEmulatorBinary: '~/Android/Sdk/emulator/emulator' },
-    missing.runner
-  )
-  assert.equal(missingResult.ok, false)
-  assert.equal(missingResult.reachable, true)
-  assert.equal(missingResult.binaryFound, false)
-  assert.equal(missingResult.hint?.title, 'Remote emulator binary missing')
-
-  const publickey = fakeSsh({ code: 255, stdout: '', stderr: '192.168.1.10: Permission denied (publickey).\r\n' })
-  const publickeyResult = await testSshConnection(
-    { remoteDeviceTarget: '192.168.1.10', remoteEmulatorBinary: '~/Android/Sdk/emulator/emulator' },
-    publickey.runner
-  )
-  assert.equal(publickeyResult.ok, false)
-  assert.equal(publickeyResult.reachable, false)
-  assert.equal(publickeyResult.hint?.title, 'SSH key rejected')
-  assert.ok(publickeyResult.hint?.raw.includes('Permission denied (publickey)'))
-  assert.ok(publickeyResult.message.includes('SSH key rejected'))
-
-  const unknown = fakeSsh({ code: 1, stdout: '', stderr: 'weird failure' })
-  const unknownResult = await testSshConnection(
-    { remoteDeviceTarget: 'dev@host', remoteEmulatorBinary: '~/Android/Sdk/emulator/emulator' },
-    unknown.runner
-  )
-  assert.equal(unknownResult.ok, false)
-  assert.equal(unknownResult.hint?.title, 'SSH test failed')
-  assert.equal(unknownResult.hint?.raw, 'weird failure')
-})
-
-test('SSH test refuses an empty or flag-like target without running ssh', async () => {
-  for (const target of ['', '-oProxyCommand=id']) {
-    const fake = fakeSsh({ code: 0, stdout: 'ok\nEMULATOR_OK\n', stderr: '' })
-    const result = await testSshConnection(
-      { remoteDeviceTarget: target, remoteEmulatorBinary: '~/Android/Sdk/emulator/emulator' },
-      fake.runner
-    )
-    assert.equal(fake.calls.length, 0)
-    assert.equal(result.ok, false)
-    assert.ok(/Remote SSH target/.test(result.message))
+    await worker.deactivate()
   }
 })
 
@@ -767,6 +626,58 @@ test('web.build success returns plain JSON and refreshes build info', async () =
   })
 })
 
+test('work.cancel stops a background web.build and the job message is Cancelled.', async () => {
+  let calls = 0
+  await withWebProject(async (_cmd, _args, cwd, timeoutMs, onOutput, env) => {
+    calls += 1
+    return run(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], cwd, timeoutMs, onOutput, env)
+  }, async (worker) => {
+    const result = await worker.request('web.build', undefined)
+    assert.equal(result.ok, true)
+    assert.equal((await worker.request('work.cancel', { name: 'web.build' })).cancelled, true)
+    const state = await waitWebJob(worker)
+    assert.equal(state.job?.ok, false)
+    assert.equal(state.job?.message, 'Cancelled.')
+    assert.equal(calls, 1)
+  })
+})
+
+test('work.cancel stops a background android.build and the job message is Cancelled.', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'game-ops-androidbuild-'))
+  writeFileSync(join(root, 'project.godot'), 'config_version=5\n')
+  writeFileSync(join(root, 'export_presets.cfg'), '[preset.0]\nname="Android"\nplatform="Android"\n')
+  writeFileSync(join(root, 'fake-godot.exe'), '')
+  const host = mockHost({
+    settings: {
+      defaultProjectRoot: root,
+      godotExecutable: join(root, 'fake-godot.exe'),
+      adbPath: join(tmpdir(), 'missing-adb.exe'),
+      exportPreset: 'Android'
+    }
+  })
+  const worker = await mountWorker(workerModule, { host })
+  setGodotRunner(async (_cmd, _args, cwd, timeoutMs, onOutput, env) =>
+    run(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], cwd, timeoutMs, onOutput, env))
+  try {
+    const result = await worker.request('android.build', undefined)
+    assert.equal(result.ok, true)
+    assert.equal((await worker.request('work.cancel', { name: 'android.build' })).cancelled, true)
+    let job: { running: boolean; ok: boolean; message: string } | null = null
+    for (let attempt = 0; attempt < 500; attempt += 1) {
+      job = (await worker.request('android.job', undefined)).job
+      if (job && !job.running) break
+      await new Promise((resolveWait) => setTimeout(resolveWait, 10))
+    }
+    assert.ok(job)
+    assert.equal(job.ok, false)
+    assert.equal(job.message, 'Cancelled.')
+  } finally {
+    setGodotRunner(null)
+    await worker.deactivate()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('web.build non-zero exit surfaces deduped Godot errors', async () => {
   await withWebProject(async (_cmd, _args, _cwd, _timeoutMs, onOutput) => {
     const error = '\x1b[1mERROR: Resource file not found: res://assets/data/x.tres (expected type: Resource)\x1b[0m\n   at: _export_customize (res://addons/a.gd:10)\n'
@@ -885,6 +796,154 @@ test('web.build refuses a second start and reports the running job', async () =>
   })
 })
 
+// Windows keeps a killed child's working folder locked for a moment, and rmSync does not retry that EPERM.
+async function removeWhenFree(dir: string): Promise<void> {
+  for (let left = 50; ; left--) {
+    try { rmSync(dir, { recursive: true, force: true }); return } catch (error) { if (!left) throw error }
+    await new Promise((done) => setTimeout(done, 100))
+  }
+}
+
+test('Play skips the import step when the import cache is fresh', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'game-ops-skip-import-'))
+  writeFileSync(join(root, 'project.godot'), 'config_version=5\n')
+  mkdirSync(join(root, '.godot', 'imported'), { recursive: true })
+  const exe = process.execPath
+  const store = new Map<string, unknown>()
+  const storage = {
+    async get(key: string) { return store.get(key) },
+    async set(key: string, value: unknown) { store.set(key, value) }
+  }
+  const cache = createImportCache(storage)
+  const signature = (await cache.scan(root, exe)).all
+  const host = mockHost({
+    storage: { [`importSig:${root}`]: signature },
+    settings: { defaultProjectRoot: root, godotExecutable: exe }
+  })
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    const result = await worker.request('game.run', { mode: 'gles3' })
+    assert.equal(result.ok, true)
+    assert.match(result.message, /^GLES3 Play started$/)
+  } finally {
+    await worker.deactivate()
+    await removeWhenFree(root)
+  }
+})
+
+async function mountGodotWorkerWithFakeRelease(calls: { count: number }) {
+  const root = mkdtempSync(join(tmpdir(), 'game-ops-release-editors-'))
+  writeFileSync(join(root, 'project.godot'), 'config_version=5\n')
+  mkdirSync(join(root, '.godot', 'imported'), { recursive: true })
+  const exe = process.execPath
+  const store = new Map<string, unknown>()
+  const storage = {
+    async get(key: string) { return store.get(key) },
+    async set(key: string, value: unknown) { store.set(key, value) }
+  }
+  const cache = createImportCache(storage)
+  const signature = (await cache.scan(root, exe)).all
+  const host = mockHost({
+    storage: { [`importSig:${root}`]: signature },
+    settings: { defaultProjectRoot: root, godotExecutable: exe }
+  })
+  workerModule.setReleasePlayEditorsForTest(async () => { calls.count++ })
+  const worker = await mountWorker(workerModule, { host })
+  const cleanup = async () => {
+    workerModule.setReleasePlayEditorsForTest(null)
+    workerModule.setActiveUnityPlayForTest(null)
+    await worker.deactivate()
+    await removeWhenFree(root)
+  }
+  return { root, worker, cleanup }
+}
+
+test('starting Godot releases play editors', async () => {
+  const calls = { count: 0 }
+  const { worker, cleanup } = await mountGodotWorkerWithFakeRelease(calls)
+  try {
+    const result = await worker.request('game.run', { mode: 'gles3' })
+    assert.equal(result.ok, true)
+    assert.ok(calls.count >= 1, 'releasePlayEditors called')
+  } finally { await cleanup() }
+})
+
+test('starting Godot does not release play editors while a Unity job is in phase build', async () => {
+  const calls = { count: 0 }
+  const { worker, cleanup } = await mountGodotWorkerWithFakeRelease(calls)
+  try {
+    workerModule.setActiveUnityPlayForTest({
+      job: () => ({ phase: 'build', running: true, root: '', orientation: null, errors: [] })
+    } as never)
+    const result = await worker.request('game.run', { mode: 'gles3' })
+    assert.equal(result.ok, true)
+    assert.equal(calls.count, 0)
+  } finally { await cleanup() }
+})
+
+test('godot.autoImport defaults to enabled and persists toggles', async () => {
+  const host = mockHost()
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    assert.deepEqual(await worker.request('godot.autoImport', undefined), { enabled: true })
+    assert.deepEqual(await worker.request('godot.autoImport', { enabled: false }), { enabled: false })
+    assert.deepEqual(await worker.request('godot.autoImport', {}), { enabled: false })
+    assert.deepEqual(await worker.request('godot.autoImport', { enabled: true }), { enabled: true })
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('restart relaunches the running game project after the active project switches', async () => {
+  if (process.platform !== 'win32') return // the fake Godot is built with the Windows C# compiler
+  const csc = 'C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe'
+  assert.equal(existsSync(csc), true, 'csc.exe is needed for the fake Godot executable')
+  const dir = mkdtempSync(join(tmpdir(), 'game-ops-restart-'))
+  const firstRoot = join(dir, 'first')
+  const secondRoot = join(dir, 'second')
+  const exe = join(dir, 'fake-godot.exe')
+  const log = join(dir, 'launches.txt')
+  let worker: MountedWorker | undefined
+  try {
+    for (const root of [firstRoot, secondRoot]) {
+      mkdirSync(join(root, '.godot', 'imported'), { recursive: true })
+      writeFileSync(join(root, 'project.godot'), 'config_version=5\n')
+    }
+    const source = join(dir, 'fake-godot.cs')
+    writeFileSync(source, 'using System; using System.IO; class P { static void Main(string[] a) { File.AppendAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "launches.txt"), string.Join("\\t", a) + "\\n"); while (true) System.Threading.Thread.Sleep(1000); } }')
+    assert.equal(spawnSync(csc, ['/nologo', `/out:${exe}`, source]).status, 0)
+    const cache = createImportCache({
+      async get() { return undefined },
+      async set() {}
+    })
+    const storage: Record<string, string> = {}
+    for (const root of [firstRoot, secondRoot]) storage[`importSig:${root}`] = (await cache.scan(root, exe)).all
+    worker = await mountWorker(workerModule, {
+      host: mockHost({ storage, settings: { defaultProjectRoot: firstRoot, godotExecutable: exe } })
+    })
+    const readLaunches = () => existsSync(log) ? readFileSync(log, 'utf8').trim().split(/\r?\n/).filter(Boolean) : []
+    const waitLaunches = async (count: number) => {
+      for (let attempt = 0; attempt < 600; attempt += 1) {
+        if (readLaunches().length >= count) return
+        await new Promise((resolveWait) => setTimeout(resolveWait, 50))
+      }
+    }
+    assert.equal((await worker.request('game.run', { mode: 'gles3' })).ok, true)
+    await waitLaunches(1)
+    assert.equal((await worker.request('game.selectProject', { path: secondRoot })).ok, true)
+    assert.equal((await worker.request('game.restartGodot', undefined)).ok, true)
+    await waitLaunches(2)
+    const launches = readLaunches()
+    assert.equal(launches.length, 2)
+    assert.equal(launches[0].split('\t')[1], firstRoot)
+    assert.equal(launches[1].split('\t')[0], '--path')
+    assert.equal(launches[1].split('\t')[1], firstRoot)
+  } finally {
+    if (worker) await worker.deactivate()
+    await removeWhenFree(dir)
+  }
+})
+
 test('matchExternalGodot needs the project path on a boundary', () => {
   const listing = '123\tC:\\Godot\\godot.exe --path "C:\\Games\\MyGame"\r\n456\tgodot.exe --path C:\\Games\\MyGame2'
   assert.equal(matchExternalGodot(listing, 'C:\\Games\\MyGame'), '123')
@@ -893,3 +952,32 @@ test('matchExternalGodot needs the project path on a boundary', () => {
   assert.equal(matchExternalGodot('456\tgodot.exe --path C:\\Games\\MyGame2', 'C:\\Games\\MyGame'), null)
 })
 
+
+test('project.saveOverride on one-way mirror stores in orca.storage and survives file overwrite; two-way/local use file', async () => {
+  for (const oneWay of [true, false]) {
+    const root = mkdtempSync(join(tmpdir(), 'game-ops-override-'))
+    writeFileSync(join(root, 'project.godot'), 'config_version=5\n')
+    const storage: Record<string, string> = {}
+    const host = mockHost({ storage, settings: { defaultProjectRoot: root } })
+    const worker = await mountWorker(workerModule, { host })
+    workerModule.setOneWayMirrorCheckerForTest(async () => oneWay)
+    try {
+      const saved = await worker.request('project.saveOverride', { values: { appName: 'Saved Name' } }) as any
+      assert.equal(saved.ok, true)
+      if (oneWay) {
+        assert.equal(saved.message, 'Saved on this computer (this folder is a read-only copy).')
+        assert.equal(existsSync(join(root, '.godot-builder.json')), false)
+        const cfg = await worker.request('project.config', undefined) as any
+        assert.equal(cfg.values.appName, 'Saved Name')
+      } else {
+        assert.equal(existsSync(join(root, '.godot-builder.json')), true)
+        const cfg = await worker.request('project.config', undefined) as any
+        assert.equal(cfg.values.appName, 'Saved Name')
+      }
+    } finally {
+      workerModule.setOneWayMirrorCheckerForTest(null)
+      await worker.deactivate()
+      rmSync(root, { recursive: true, force: true })
+    }
+  }
+})

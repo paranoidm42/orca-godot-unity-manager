@@ -5,7 +5,7 @@ description: Test a Godot game on Android phones or emulators attached to THIS m
 
 # Godot mobile test (server side)
 
-You are running on the machine that has the game folder and the phones. Everything below runs here with plain `adb`; the Godot Builder panel on the user's PC is not involved.
+You are running on the machine that has the game folder and the phones. Everything below runs here with plain `adb`; the Godot/Unity Manager panel on the user's PC is not involved.
 
 ## Rules (shared adb server)
 

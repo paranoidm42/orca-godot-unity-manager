@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import { deepEqual, equal } from 'node:assert/strict'
-import { candidatePaths, detectTools, pickGodotExecutable } from './toolDetector'
+import { candidatePaths, detectTools, listGodots, pickGodotExecutable } from './toolDetector'
 import type { DetectorDeps } from './toolDetector'
 import type { PathEnv } from './ports'
 
@@ -327,4 +327,30 @@ test('a throwing which does not break detection for other tools', async () => {
       source: 'path'
     }
   })
+})
+
+test('listGodots collects PATH, known and scanned Godot* folders, preferring console on win32', async () => {
+  const downloads = 'C:\\Users\\tester\\Downloads'
+  const folder = downloads + '\\Godot_v4.2-stable_win64'
+  const deps = makeDeps({
+    platform: 'win32',
+    home: winHome,
+    env: { ProgramFiles: 'C:\\Program Files' },
+    existing: [
+      'C:\\Program Files\\Godot\\Godot_console.exe',
+      'C:\\Program Files\\Godot\\Godot.exe',
+      'C:\\tools\\Godot_v4.5-stable_win64.exe'
+    ],
+    dirs: {
+      [downloads]: ['Godot_v4.2-stable_win64', 'other'],
+      [folder]: ['Godot_v4.2-stable_win64.exe', 'Godot_v4.2-stable_win64_console.exe', 'Godot_v9.9_mono.exe']
+    },
+    which: async (name) => (name === 'godot' ? 'C:\\tools\\Godot_v4.5-stable_win64.exe' : null)
+  })
+  const items = await listGodots(deps)
+  deepEqual(items, [
+    { path: 'C:\\tools\\Godot_v4.5-stable_win64.exe', version: '4.5' },
+    { path: 'C:\\Program Files\\Godot\\Godot_console.exe', version: '' },
+    { path: folder + '\\Godot_v4.2-stable_win64_console.exe', version: '4.2' }
+  ])
 })

@@ -43,7 +43,7 @@ export function detectTests(fs: FileReader & DirLister, root: string): TestInfo 
   let runner: TestRunnerId | null = null
   let runnerLabel = 'No test runner detected'
 
-  if (fs.exists(absolutePath(root, 'addons/gdUnit4/runtest.gd'))) {
+  if (fs.exists(absolutePath(root, 'addons/gdUnit4/bin/GdUnitCmdTool.gd'))) {
     runner = 'gdunit4'
     runnerLabel = 'gdUnit4'
   } else if (fs.exists(absolutePath(root, 'addons/gut/gut_cmdln.gd'))) {
@@ -102,9 +102,11 @@ export function testArgs(
       '--path',
       root,
       '-s',
-      'res://addons/gdUnit4/runtest.gd',
+      'res://addons/gdUnit4/bin/GdUnitCmdTool.gd',
       '-a',
       'res://' + suiteId,
+      // gdUnit4 refuses to run without a window unless told otherwise.
+      '--ignoreHeadlessMode',
     ]
   }
 

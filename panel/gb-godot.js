@@ -1,26 +1,21 @@
 (function () {
   'use strict';
 
+  // The switch always shows what the worker stored, also after a failed change.
+  async function autoScan(input) {
+    const box = document.querySelector('[data-role="auto-scan"]');
+    try {
+      const result = await GB.rpc('godot.autoImport', input);
+      if (box && result) box.checked = result.enabled !== false;
+    } catch (error) {
+      if (input.enabled === undefined) return;
+      if (box) box.checked = !input.enabled;
+      GB.notice(GB.errorText(error), false);
+    }
+  }
+
   function mount(root) {
-    root.innerHTML = `
-      <div class="gb-stack gb-gap-sm">
-        <div data-role="target"></div>
-        <div data-role="mirrors"></div>
-
-        <section class="gb-card">
-          <div class="gb-actionbar">
-            <button type="button" class="gb-btn gb-btn-primary" data-action="run-gles3">${GB.icon('play')}<span>GLES3</span></button>
-            <button type="button" class="gb-btn gb-btn-ghost gb-btn-icon" data-action="restart" title="Restart GLES3" aria-label="Restart GLES3">${GB.icon('refresh')}</button>
-            <button type="button" class="gb-btn gb-btn-warning" data-action="run-vulkan">${GB.icon('bolt')}<span>Vulkan</span></button>
-            <button type="button" class="gb-btn gb-btn-ghost gb-btn-icon" data-action="run-editor" title="Open editor" aria-label="Open editor">${GB.icon('gear')}</button>
-            <button type="button" class="gb-btn gb-btn-ghost gb-btn-icon" data-action="run-import" title="Import assets" aria-label="Import assets">${GB.icon('download')}</button>
-          </div>
-        </section>
-
-        <details class="gb-card gb-fold">
-          <summary class="gb-card-head">
-            <div class="gb-card-title">${GB.icon('bolt')}<span>Fresh Run</span></div>
-          </summary>
+    const freshBody = `
           <div class="gb-card-sub">Pick the user:// files to delete for a clean start. Everything you pick is backed up as a snapshot first; if the game fails to launch the files are put back.</div>
           <div class="gb-kv"><span class="gb-kv-key">User data folder</span><span class="gb-kv-val gb-mono" data-role="user-data"></span></div>
           <div class="gb-row gb-gap-sm gb-wrap">
@@ -38,13 +33,8 @@
           <div class="gb-row gb-row-end gb-wrap">
             <button type="button" class="gb-btn gb-btn-primary gb-btn-sm" data-action="fresh">${GB.icon('bolt')}<span>Fresh Run</span></button>
             <button type="button" class="gb-btn gb-btn-ghost gb-btn-sm" data-action="fresh-logcat">${GB.icon('terminal')}<span>Fresh Run + Logcat</span></button>
-          </div>
-        </details>
-
-        <details class="gb-card gb-fold">
-          <summary class="gb-card-head">
-            <div class="gb-card-title">${GB.icon('save')}<span>Snapshots</span></div>
-          </summary>
+          </div>`;
+    const snapshotsBody = `
           <div class="gb-card-sub">Named snapshots of the user:// folder. Restore never touches logs or caches. A safety snapshot is made automatically before every restore.</div>
           <div class="gb-row gb-gap-sm gb-wrap">
             <input class="gb-input gb-grow" data-role="snap-name" placeholder="Snapshot name, e.g. Before Boss" maxlength="80" aria-label="Snapshot name" />
@@ -55,45 +45,77 @@
             <input type="checkbox" class="gb-switch-input" data-role="restore-confirm" />
             <span class="gb-switch-track"></span>
             <span class="gb-switch-text">Confirm: restoring replaces files in the user data folder</span>
-          </label>
-        </details>
-
-        <details class="gb-card gb-fold">
-          <summary class="gb-card-head">
-            <div class="gb-card-title">${GB.icon('test')}<span>Unit tests</span></div>
+          </label>`;
+    const testsBody = `
+          <div class="gb-row gb-gap-sm">
             <span class="gb-badge gb-badge-neutral" data-role="runner"></span>
-          </summary>
+          </div>
           <div class="gb-row gb-gap-sm">
             <select class="gb-select gb-grow" data-role="suite" aria-label="Test suite"></select>
             <button type="button" class="gb-btn gb-btn-success gb-btn-sm" data-action="run-suite">${GB.icon('check')}<span>Run Suite</span></button>
           </div>
           <div class="gb-small gb-muted" data-role="tests-hint" hidden>Install gdUnit4 or GUT in addons/ to run tests from here.</div>
-          <div data-role="summaries"></div>
-        </details>
+          <div data-role="summaries"></div>`;
+    const projectCheckBody = `
+          <div class="gb-row gb-gap-sm gb-wrap">
+            <button type="button" class="gb-btn gb-btn-ghost gb-btn-sm" data-action="run-import" title="Scan files now (import)" aria-label="Scan files now">${GB.icon('download')}<span>Scan files now (import)</span></button>
+          </div>`;
+
+    root.innerHTML = `
+      <div class="gb-stack gb-gap-sm">
+        ${GB.playKit.runCard({
+          playAction: 'run-gles3',
+          restartAction: 'restart',
+          stopAction: 'stop-game',
+          editorAction: 'run-editor', editorLabel: 'Editor', editorIcon: 'gear', editorTitle: 'Open editor',
+          segments: [{ value: 'gles3', label: 'OpenGL' }, { value: 'vulkan', label: 'Vulkan' }],
+          segmentAction: 'godot-mode',
+          selected: (GB.state && GB.state.godotMode) || 'gles3',
+          statusRole: 'play-status',
+          switchHtml: `<label class="gb-switch" title="Play scans only when files changed. With this on, changes are scanned in the background about a minute after you stop editing.">
+            <input type="checkbox" class="gb-switch-input" data-role="auto-scan" />
+            <span class="gb-switch-track"></span>
+            <span class="gb-switch-text">Auto scan changed files</span>
+          </label>`
+        })}
+
+        ${GB.playKit.toolsCard(
+          GB.playKit.toolRow({ name: 'Tests', hint: 'gdUnit4 or GUT', icon: 'test', body: testsBody, extra: GB.helpButton('tests') })
+          + GB.playKit.toolRow({ name: 'Clean start', hint: 'Delete save files, play fresh', icon: 'bolt', body: freshBody, extra: GB.helpButton('clean-start') })
+          + GB.playKit.toolRow({ name: 'Snapshots', hint: 'Saved user data', icon: 'save', body: snapshotsBody, extra: GB.helpButton('snapshots') })
+          + GB.playKit.toolRow({ name: 'Project check', hint: 'Import and errors', icon: 'download', body: projectCheckBody, extra: GB.helpButton('project-check') })
+        )}
 
         <div data-role="procs"></div>
         <div data-role="fps"></div>
       </div>
     `;
 
-    GB.targetCard.mount(GB.q(root, '[data-role="target"]'));
-    GB.mirrorCard.mount(GB.q(root, '[data-role="mirrors"]'));
+    void autoScan({});
 
     root.addEventListener('click', (event) => {
-      const target = event.target instanceof Element ? event.target : null;
+      const target = event.target && typeof event.target.closest === 'function' ? event.target : null;
       const button = target ? target.closest('[data-action]') : null;
       if (!button || !root.contains(button)) return;
       const action = button.dataset.action;
       if (action === 'run-gles3') {
+        GB.set({ godotMode: 'gles3' });
         void GB.actions.runGodot('gles3');
       } else if (action === 'run-vulkan') {
+        GB.set({ godotMode: 'vulkan' });
         void GB.actions.runGodot('vulkan');
+      } else if (action === 'godot-mode') {
+        GB.set({ godotMode: button.dataset.value === 'vulkan' ? 'vulkan' : 'gles3' });
       } else if (action === 'run-editor') {
         void GB.actions.runGodot('editor');
       } else if (action === 'run-import') {
         void GB.actions.runGodot('import');
       } else if (action === 'restart') {
-        void GB.actions.restartGles3();
+        void GB.actions.restartGodot();
+      } else if (action === 'stop-game') {
+        const running = (GB.state.processes || []).find((p) => p.status === 'running' && (p.id === 'godot-gles3' || p.id === 'godot-vulkan'));
+        const id = button.dataset.id || (running && running.id);
+        if (id) void GB.actions.stopProcess(id);
       } else if (action === 'fresh') {
         void GB.actions.freshRun();
       } else if (action === 'fresh-logcat') {
@@ -119,9 +141,11 @@
 
     root.addEventListener('change', (event) => {
       const target = event.target;
-      if (!(target instanceof HTMLElement)) return;
+      if (!target || typeof target !== 'object' || !target.dataset) return;
       const role = target.dataset.role;
-      if (role === 'fresh-confirm') {
+      if (role === 'auto-scan') {
+        void autoScan({ enabled: target.checked });
+      } else if (role === 'fresh-confirm') {
         GB.set({ freshConfirm: target.checked });
       } else if (role === 'restore-confirm') {
         GB.set({ restoreConfirm: target.checked });
@@ -134,7 +158,7 @@
 
     root.addEventListener('input', (event) => {
       const target = event.target;
-      if (!(target instanceof HTMLElement)) return;
+      if (!target || typeof target !== 'object' || !target.dataset) return;
       const role = target.dataset.role;
       if (role === 'manual') {
         GB.state.manualPath = target.value;
@@ -153,6 +177,9 @@
     const busy = !!state.busy;
     const processes = state.processes || [];
     const glesRunning = processes.some((process) => process.id === 'godot-gles3' && process.status === 'running');
+    const vulkanRunning = processes.some((process) => process.id === 'godot-vulkan' && process.status === 'running');
+    const gameRunning = processes.find((process) => process.status === 'running' && (process.id === 'godot-gles3' || process.id === 'godot-vulkan'));
+    const mode = state.godotMode === 'vulkan' ? 'vulkan' : 'gles3';
     const project = state.project;
     const saveInfo = state.saveInfo;
     const files = saveInfo?.files ?? [];
@@ -163,11 +190,22 @@
       ?? [...processes].reverse().find((process) => process.fpsSamples.length > 0)
       ?? processes.find((process) => process.status === 'running');
 
-    GB.targetCard.update(state);
-
-    GB.setDisabled(GB.q(root, '[data-action="run-gles3"]'), busy || !project?.projectFileExists);
-    GB.setDisabled(GB.q(root, '[data-action="restart"]'), busy || !glesRunning);
-    GB.setDisabled(GB.q(root, '[data-action="run-vulkan"]'), busy || !project?.projectFileExists);
+    // Play runs the selected segment; the action name follows it (run-gles3 / run-vulkan).
+    const playBtn = GB.q(root, '[data-action="run-gles3"]') || GB.q(root, '[data-action="run-vulkan"]');
+    if (playBtn) { playBtn.dataset.action = mode === 'vulkan' ? 'run-vulkan' : 'run-gles3'; playBtn.setAttribute('data-action', playBtn.dataset.action); }
+    root.querySelectorAll('[data-action="godot-mode"]').forEach((btn) => {
+      const on = btn.dataset.value === mode;
+      btn.classList.toggle('is-active', on);
+      btn.setAttribute('aria-pressed', String(on));
+    });
+    GB.setDisabled(playBtn, busy || !project?.projectFileExists);
+    GB.setDisabled(GB.q(root, '[data-action="restart"]'), busy || !gameRunning);
+    const stopBtn = GB.q(root, '[data-action="stop-game"]');
+    if (stopBtn) { if (gameRunning) { stopBtn.dataset.id = gameRunning.id; stopBtn.setAttribute('data-id', gameRunning.id); } }
+    GB.setDisabled(stopBtn, !gameRunning);
+    GB.setText(GB.q(root, '[data-role="play-status"]'),
+      gameRunning ? `${gameRunning.label || (vulkanRunning ? 'Vulkan' : 'OpenGL')} · running`
+        : mode === 'vulkan' ? 'Vulkan · ready' : 'OpenGL · ready');
     GB.setDisabled(GB.q(root, '[data-action="run-editor"]'), busy || !project?.projectFileExists);
     GB.setDisabled(GB.q(root, '[data-action="run-import"]'), busy || !project?.projectFileExists);
 
@@ -265,7 +303,7 @@
     const running = processes.filter((process) => process.status === 'running');
     const procs = GB.q(root, '[data-role="procs"]');
     const procsHtml = running.length
-      ? `<section class="gb-card"><div class="gb-card-head"><div class="gb-card-title"><span>Running</span></div></div><div class="gb-proc-list">${running.map((process) => `<div class="gb-proc"><span class="gb-dot gb-dot-ok"></span><span class="gb-proc-label">${GB.esc(process.label)} · running</span><button type="button" class="gb-btn gb-btn-danger gb-btn-sm" data-action="stop" data-id="${GB.esc(process.id)}">${GB.icon('stop')}<span>Stop</span></button></div>`).join('')}</div></section>`
+      ? `<section class="gb-card"><div class="gb-card-head"><div class="gb-card-title">${GB.helpButton('running')}<span>Running</span></div></div><div class="gb-proc-list">${running.map((process) => `<div class="gb-proc"><span class="gb-dot gb-dot-ok"></span><span class="gb-proc-label">${GB.esc(process.label)} · running</span><button type="button" class="gb-btn gb-btn-danger gb-btn-sm" data-action="stop" data-id="${GB.esc(process.id)}">${GB.icon('stop')}<span>Stop</span></button></div>`).join('')}</div></section>`
       : '';
     GB.setHtml(procs, procsHtml);
 

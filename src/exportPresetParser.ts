@@ -282,9 +282,3 @@ export function findPresetByPlatform(
   return presets.find((preset) => preset.platform.toLowerCase() === target)
 }
 
-export function findPresetByName(
-  presets: readonly ExportPreset[],
-  name: string
-): ExportPreset | undefined {
-  return presets.find((preset) => preset.name === name)
-}

@@ -2,9 +2,11 @@ import { SSH_TARGET_RE, SERIAL_RE } from './validate.ts';
 export interface CmdResult { code: number; stdout: string; stderr: string }
 export interface HostLink { target: string; serial: string; localPort: number; remoteHost: string; remotePort: number; forwarded: boolean; switched: boolean }
 export interface HostsSaved { hosts: string[]; links: HostLink[] }
-export interface HostDevice { serial: string; state: string; model: string; localSerial: string | null }
+export interface HostDevice { serial: string; state: string; model: string; localSerial: string | null; localState: string | null }
+export interface HostsList extends HostsSaved { names: Record<string, string> }
 export interface HostDeps {
   ssh(target: string, command: string): Promise<CmdResult>
+  sshConfig?(target: string): Promise<CmdResult>
   adb(args: string[]): Promise<CmdResult>
   startTunnel(sshArgs: string[]): void
   processListing(): Promise<string>
@@ -12,6 +14,7 @@ export interface HostDeps {
   portOpen(port: number): Promise<boolean>
   delay(ms: number): Promise<void>
   load(): Promise<HostsSaved>
+  now?(): number
   save(value: HostsSaved): Promise<void>
 }
 
@@ -52,6 +55,21 @@ export function findForwardPid(listing: string, link: HostLink): number | null {
   return null;
 }
 
+export function parseSshConfig(stdout: string, fallback: string): string {
+  let user = '', hostname = '', port = '';
+  for (const line of stdout.split(/\r?\n/)) {
+    const m = line.trim().match(/^(hostname|user|port)\s+(.+)$/i);
+    if (!m) continue;
+    const v = m[2].trim().split(/\s+/)[0];
+    if (m[1].toLowerCase() === 'hostname') hostname = v;
+    else if (m[1].toLowerCase() === 'user') user = v;
+    else port = v;
+  }
+  if (!hostname) return fallback;
+  const base = user ? `${user}@${hostname}` : hostname;
+  return port && port !== '22' ? `${base}:${port}` : base;
+}
+
 function parseState(stdout: string, serial: string): string | null {
   for (const line of stdout.split(/\r?\n/)) {
     const s = line.trim();
@@ -73,28 +91,71 @@ export function createDeviceHosts(deps: HostDeps) {
     );
   };
 
-  const list = async (): Promise<HostsSaved> => deps.load();
+  const now = () => deps.now?.() ?? Date.now();
+  const backoff = new Map<string, { until: number; delay: number }>();
+  let knownLinks: HostLink[] | null = null;
+  const linkKey = (target: string, serial: string) => `${target}\u0000${serial}`;
+  const loadSaved = async (): Promise<HostsSaved> => { const v = await deps.load(); knownLinks = v.links; return v; };
+  const saveSaved = async (v: HostsSaved): Promise<void> => { await deps.save(v); knownLinks = v.links; };
+  const noteFailure = (target: string, serial: string) => {
+    const k = linkKey(target, serial); const prev = backoff.get(k);
+    const delay = prev ? Math.min(prev.delay * 2, 600_000) : 60_000;
+    backoff.set(k, { until: now() + delay, delay });
+  };
+  const clearBackoff = (target: string, serial: string) => backoff.delete(linkKey(target, serial));
+  const isBackedOff = (target: string, serial: string) => (backoff.get(linkKey(target, serial))?.until ?? 0) > now();
+  /** False when nothing is due: no known links, or every known link is in backoff. Unknown (never loaded) counts as due. */
+  const restorePending = (): boolean => {
+    if (knownLinks === null) return true;
+    return knownLinks.some((l) => !isBackedOff(l.target, l.serial));
+  };
+  const nameCache = new Map<string, string>();
+  const resolveName = async (target: string): Promise<string> => {
+    const cached = nameCache.get(target);
+    if (cached !== undefined) return cached;
+    let name = target;
+    if (deps.sshConfig) {
+      try {
+        const res = await deps.sshConfig(target);
+        if (res.code === 0) name = parseSshConfig(res.stdout, target);
+      } catch {}
+    }
+    nameCache.set(target, name);
+    return name;
+  };
+
+  /** `alsoUsed`: servers of synced projects, listed even when they were never added here. */
+  const list = async (alsoUsed: readonly string[] = []): Promise<HostsList> => {
+    const saved = await loadSaved();
+    const names: Record<string, string> = {};
+    const hosts = [...new Set([...saved.hosts, ...alsoUsed])];
+    await Promise.all(hosts.map(async (h) => { names[h] = await resolveName(h); }));
+    return { ...saved, hosts, names };
+  };
 
   const add = async (target: string): Promise<{ ok: boolean; message: string }> => {
     const t = target.trim();
     if (!SSH_TARGET_RE.test(t)) return { ok: false, message: 'Invalid target' };
-    const saved = await deps.load();
+    nameCache.delete(t);
+    const saved = await loadSaved();
     if (!saved.hosts.includes(t)) {
       saved.hosts.push(t);
-      await deps.save(saved);
+      await saveSaved(saved);
     }
     return { ok: true, message: 'Added' };
   };
 
-  const scan = async (target: string): Promise<{ ok: boolean; message: string; devices: HostDevice[] }> => {
+  const scan = async (target: string, alsoUsed: readonly string[] = []): Promise<{ ok: boolean; message: string; devices: HostDevice[] }> => {
     const t = target.trim();
     if (!SSH_TARGET_RE.test(t)) return { ok: false, message: 'Invalid target', devices: [] };
-    const saved = await deps.load();
-    if (!saved.hosts.includes(t)) return { ok: false, message: 'Host not saved', devices: [] };
+    const saved = await loadSaved();
+    if (!saved.hosts.includes(t) && !alsoUsed.includes(t)) return { ok: false, message: 'Host not saved', devices: [] };
     const res = await remote(t, undefined, ['devices', '-l']);
     if (res.code !== 0) {
       return { ok: false, message: res.stderr || res.stdout || 'Scan failed', devices: [] };
     }
+    let localOut = '';
+    try { localOut = (await deps.adb(['devices'])).stdout; } catch {}
     const devices: HostDevice[] = [];
     for (const line of res.stdout.split(/\r?\n/)) {
       const s = line.trim();
@@ -110,6 +171,7 @@ export function createDeviceHosts(deps: HostDeps) {
         state,
         model: modelMatch ? modelMatch[1] : '',
         localSerial: link ? `127.0.0.1:${link.localPort}` : null,
+        localState: link ? parseState(localOut, `127.0.0.1:${link.localPort}`) : null,
       });
     }
     return { ok: true, message: 'Scanned', devices };
@@ -119,7 +181,7 @@ export function createDeviceHosts(deps: HostDeps) {
     const t = target.trim();
     const s = serial.trim();
     if (!SSH_TARGET_RE.test(t) || !SERIAL_RE.test(s)) return { ok: false, message: 'Invalid target or serial' };
-    const saved0 = await deps.load();
+    const saved0 = await loadSaved();
     if (!saved0.hosts.includes(t)) return { ok: false, message: 'Host not saved' };
     const link = saved0.links.find((l) => l.target === t && l.serial === s);
     if (!link) return { ok: true, message: 'Not connected' };
@@ -148,36 +210,52 @@ export function createDeviceHosts(deps: HostDeps) {
         message: 'Could not switch the phone back to USB mode; its network adb port may still be open. Press Disconnect again.',
       };
     }
-    const saved = await deps.load();
+    const saved = await loadSaved();
     saved.links = saved.links.filter((l) => !(l.target === t && l.serial === s));
-    await deps.save(saved);
+    await saveSaved(saved);
     return { ok: true, message: 'Disconnected' };
   };
 
   const remove = async (target: string): Promise<{ ok: boolean; message: string }> => {
     const t = target.trim();
     if (!SSH_TARGET_RE.test(t)) return { ok: false, message: 'Invalid target' };
-    const saved0 = await deps.load();
+    const saved0 = await loadSaved();
     if (!saved0.hosts.includes(t)) return { ok: false, message: 'Host not found' };
     for (const link of saved0.links.filter((l) => l.target === t)) {
       await disconnect(t, link.serial);
     }
-    const saved = await deps.load();
+    nameCache.delete(t);
+    const saved = await loadSaved();
     saved.hosts = saved.hosts.filter((h) => h !== t);
     saved.links = saved.links.filter((l) => l.target !== t);
-    await deps.save(saved);
+    await saveSaved(saved);
     return { ok: true, message: 'Removed' };
   };
 
-  const connect = async (target: string, serial: string): Promise<{ ok: boolean; message: string; localSerial: string | null }> => {
+  const connect = async (target: string, serial: string, alsoUsed: readonly string[] = []): Promise<{ ok: boolean; message: string; localSerial: string | null }> => {
     const t = target.trim();
     const s = serial.trim();
     if (!SSH_TARGET_RE.test(t) || !SERIAL_RE.test(s)) {
       return { ok: false, message: 'Invalid target or serial', localSerial: null };
     }
-    let saved = await deps.load();
-    if (!saved.hosts.includes(t)) return { ok: false, message: 'Host not saved', localSerial: null };
-    const sc = await scan(t);
+    clearBackoff(t, s);
+    let saved = await loadSaved();
+    if (!saved.hosts.includes(t)) {
+      if (!alsoUsed.includes(t)) return { ok: false, message: 'Host not saved', localSerial: null };
+      saved.hosts.push(t);
+      await saveSaved(saved);
+    }
+    // Disconnect puts the phone back in USB mode and adbd restarts, so it is missing for a few seconds.
+    const waitForPhone = async () => {
+      let sc = await scan(t, alsoUsed);
+      for (let i = 0; i < 8 && sc.ok && sc.devices.find((d) => d.serial === s)?.state !== 'device'; i++) {
+        if (sc.devices.find((d) => d.serial === s)?.state === 'unauthorized') break;
+        await deps.delay(1500);
+        sc = await scan(t, alsoUsed);
+      }
+      return sc;
+    };
+    const sc = await waitForPhone();
     if (!sc.ok) return { ok: false, message: sc.message, localSerial: null };
     const dev = sc.devices.find((d) => d.serial === s);
     if (!dev) return { ok: false, message: `Device ${s} not found`, localSerial: null };
@@ -191,7 +269,9 @@ export function createDeviceHosts(deps: HostDeps) {
         return { ok: true, message: 'Already connected', localSerial: `127.0.0.1:${existing.localPort}` };
       }
       await disconnect(t, s);
-      saved = await deps.load();
+      await deps.delay(1500);
+      await waitForPhone();
+      saved = await loadSaved();
     }
 
     let remoteHost = '127.0.0.1';
@@ -232,7 +312,7 @@ export function createDeviceHosts(deps: HostDeps) {
         forwarded = true;
       }
 
-      saved = await deps.load();
+      saved = await loadSaved();
       let localPort: number | null = null;
       for (let p = 16000; p <= 16099; p++) {
         if (!saved.links.some((l) => l.localPort === p) && !(await deps.portOpen(p))) {
@@ -253,7 +333,7 @@ export function createDeviceHosts(deps: HostDeps) {
       };
       linkSaved = link;
       saved.links.push(link);
-      await deps.save(saved);
+      await saveSaved(saved);
       deps.startTunnel(tunnelArgs(link));
 
       let open = false;
@@ -315,14 +395,15 @@ export function createDeviceHosts(deps: HostDeps) {
     if (restoreInFlight) return restoreInFlight;
     const p = (async () => {
       try {
-        const saved = await deps.load();
+        const saved = await loadSaved();
         if (saved.links.length === 0) return false;
         const devices = await deps.adb(['devices']);
         let restored = false;
         for (const link of saved.links) {
+          if (isBackedOff(link.target, link.serial)) continue;
           const id = `127.0.0.1:${link.localPort}`;
           const state = parseState(devices.stdout, id);
-          if (state === 'device' || state === 'unauthorized') continue;
+          if (state === 'device' || state === 'unauthorized') { clearBackoff(link.target, link.serial); continue; }
           if (!(await deps.portOpen(link.localPort))) {
             deps.startTunnel(tunnelArgs(link));
             let open = false;
@@ -333,7 +414,7 @@ export function createDeviceHosts(deps: HostDeps) {
               }
               if (i < 9) await deps.delay(300);
             }
-            if (!open) continue;
+            if (!open) { noteFailure(link.target, link.serial); continue; }
           }
           // A USB re-enumeration on the server drops adb's forward, so the tunnel alone leads nowhere.
           if (link.forwarded) {
@@ -346,9 +427,15 @@ export function createDeviceHosts(deps: HostDeps) {
               }
             } catch {}
           }
-          if (state !== null) await deps.adb(['disconnect', id]);
-          await deps.adb(['connect', id]);
-          restored = true;
+          try {
+            if (state !== null) await deps.adb(['disconnect', id]);
+            await deps.adb(['connect', id]);
+            await deps.delay(700);
+            // adb connect exits 0 and says "connected" for a phone that stays offline; only its state counts.
+            if (parseState((await deps.adb(['devices'])).stdout, id) !== 'device') { noteFailure(link.target, link.serial); continue; }
+            restored = true;
+            clearBackoff(link.target, link.serial);
+          } catch { noteFailure(link.target, link.serial); }
         }
         return restored;
       } finally {
@@ -359,5 +446,5 @@ export function createDeviceHosts(deps: HostDeps) {
     return p;
   };
 
-  return { list, add, remove, scan, connect, disconnect, restore };
+  return { list, add, remove, scan, connect, disconnect, restore, restorePending };
 }

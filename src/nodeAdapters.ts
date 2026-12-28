@@ -12,6 +12,8 @@ import {
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { execFile, execFileSync, spawn } from 'node:child_process'
+import { closeSync, openSync } from 'node:fs'
 import type {
   Platform,
   PathEnv,
@@ -178,6 +180,84 @@ export function nodeDirNames(path: string): string[] | null {
   } catch {
     return null
   }
+}
+
+/** Runner for the Unity CLI port: execFile, 32 MB buffer, utf8, hidden window. */
+export function nodeUnityCliRun(command: string, args: string[], timeoutMs?: number): Promise<CommandResult> {
+  return new Promise((resolveRun) => {
+    execFile(command, args, { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, windowsHide: true, timeout: timeoutMs ?? 120_000 }, (error, stdout, stderr) => {
+      const err = error as (Error & { code?: unknown; killed?: boolean; signal?: string }) | null
+      const timedOut = Boolean(err?.killed && err.signal === 'SIGTERM')
+      const code = typeof err?.code === 'number' ? err.code : err ? -1 : 0
+      resolveRun({ code, stdout: String(stdout ?? ''), stderr: `${String(stderr ?? '')}${timedOut ? 'Command timed out.' : ''}` })
+    })
+  })
+}
+
+/** Streaming, killable runner for long Unity builds (env carries keystore passwords, never argv). */
+export function nodeUnityBuildRun(
+  command: string, args: string[],
+  opts: { env: Record<string, string | undefined>; onData(stream: 'stdout' | 'stderr', chunk: string): void; onChild(child: { pid?: number; kill(signal?: string): void }): void },
+): Promise<CommandResult> {
+  return new Promise((resolveRun) => {
+    const child = spawn(command, args, { windowsHide: true, env: opts.env, stdio: ['ignore', 'pipe', 'pipe'] })
+    opts.onChild(child as never)
+    let stdout = ''; let stderr = ''; let settled = false
+    const done = (code: number) => { if (!settled) { settled = true; resolveRun({ code, stdout, stderr }) } }
+    child.stdout?.on('data', (c: Buffer) => { const s = c.toString('utf8'); stdout += s; if (stdout.length > 32 * 1024 * 1024) stdout = stdout.slice(-32 * 1024 * 1024); opts.onData('stdout', s) })
+    child.stderr?.on('data', (c: Buffer) => { const s = c.toString('utf8'); stderr += s; if (stderr.length > 32 * 1024 * 1024) stderr = stderr.slice(-32 * 1024 * 1024); opts.onData('stderr', s) })
+    child.on('error', (e) => { stderr += String(e); done(-1) })
+    child.on('close', (code) => done(typeof code === 'number' ? code : -1))
+  })
+}
+
+/** True when a process with this pid exists. */
+export function nodePidAlive(pid: number): boolean {
+  try { process.kill(pid, 0); return true } catch { return false }
+}
+
+/** True when pid is the Unity Editor process (`Unity` / `Unity.exe`), never a reused pid. */
+const unityPids = new Map<number, { at: number; unity: boolean }>()
+/** The process list costs ~200 ms and blocks the worker, so an answer is kept for 30 s (killing always asks again). */
+export function nodeIsUnityPid(pid: number): boolean {
+  const known = unityPids.get(pid)
+  if (known && Date.now() - known.at < 30_000) return known.unity
+  const unity = readIsUnityPid(pid)
+  unityPids.set(pid, { at: Date.now(), unity })
+  return unity
+}
+
+function readIsUnityPid(pid: number): boolean {
+  try {
+    if (process.platform === 'win32') {
+      const out = execFileSyncSafe('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'])
+      const name = out.split(',')[0]?.replace(/^"|"$/g, '').trim().toLowerCase() ?? ''
+      return name === 'unity' || name === 'unity.exe'
+    }
+    const out = execFileSyncSafe('ps', ['-p', String(pid), '-o', 'comm=']).trim()
+    const base = out.split('/').pop()?.trim().toLowerCase() ?? ''
+    return base === 'unity' || base === 'unity.exe'
+  } catch { return false }
+}
+
+function execFileSyncSafe(file: string, args: string[]): string {
+  return String(execFileSync(file, args, { encoding: 'utf8', timeout: 5000, windowsHide: true }))
+}
+
+/** Kill pid's whole process tree, only when pid is a Unity Editor process. */
+export function nodeKillProcessTree(pid: number): boolean {
+  if (!readIsUnityPid(pid)) return false
+  try {
+    if (process.platform === 'win32') execFileSyncSafe('taskkill', ['/PID', String(pid), '/T', '/F'])
+    else process.kill(pid, 'SIGTERM')
+    return true
+  } catch { return false }
+}
+
+/** True when <root>/Temp/UnityLockfile exists and cannot be opened (Editor holds it). */
+export function nodeUnityLockHeld(root: string): boolean {
+  const path = join(root, 'Temp', 'UnityLockfile')
+  try { const fd = openSync(path, 'r+'); closeSync(fd); return false } catch { return existsSync(path) }
 }
 
 export function createCommandRunner(

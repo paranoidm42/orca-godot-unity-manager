@@ -1,0 +1,20 @@
+{
+  "success": true,
+  "command": "license status",
+  "data": {
+    "active": true,
+    "signedIn": true,
+    "authMode": "oauth",
+    "licenses": [
+      {
+        "product": "Unity Pro",
+        "type": "ULF",
+        "organization": "",
+        "expires": "2027-01-04T06:14:11.0000000Z"
+      }
+    ],
+    "floatingServer": null
+  },
+  "errors": [],
+  "warnings": []
+}

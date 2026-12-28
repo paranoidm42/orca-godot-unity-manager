@@ -87,12 +87,42 @@ export function readOverride(root: string): { override: Partial<ProjectConfig>; 
   return parseOverride(text)
 }
 
+export const ONE_WAY_SAVE_MESSAGE = 'Saved on this computer (this folder is a read-only copy).'
+
+export function projectOverrideKey(root: string): string {
+  return `projectOverride:${root}`
+}
+
+export interface OverrideStorage {
+  get(key: string): Promise<unknown>
+  set(key: string, value: unknown): Promise<void>
+}
+
+export function parseStoredOverride(value: unknown): { override: Partial<ProjectConfig>; error: string; present: boolean } {
+  if (value === null || value === undefined || value === '') return { override: {}, error: '', present: false }
+  const text = typeof value === 'string' ? value : JSON.stringify(value)
+  const parsed = parseOverride(text)
+  return { ...parsed, present: true }
+}
+
+export function readOverrideMerged(
+  root: string,
+  stored: unknown,
+): { override: Partial<ProjectConfig>; error: string } {
+  const file = readOverride(root)
+  const fromStorage = parseStoredOverride(stored)
+  if (!fromStorage.present) return file
+  if (fromStorage.error !== '') return { override: file.override, error: fromStorage.error }
+  return { override: { ...file.override, ...fromStorage.override }, error: file.error }
+}
+
 export function loadProjectConfig(
   root: string,
   legacy: Partial<ProjectConfig>,
+  storedOverride?: unknown,
 ): ProjectConfigInfo {
   const discovery = discoverProject(root)
-  const overrideResult = readOverride(root)
+  const overrideResult = storedOverride === undefined ? readOverride(root) : readOverrideMerged(root, storedOverride)
   const resolved = resolveProjectConfig({
     legacy,
     discovered: discovery.discovered,
@@ -114,22 +144,11 @@ export function loadProjectConfig(
   }
 }
 
-export function saveProjectOverride(
-  root: string,
+function applyOverrideValues(
+  currentOverride: Partial<ProjectConfig>,
   values: Partial<ProjectConfig>,
-): { ok: boolean; message: string } {
-  if (!existsSync(join(root, 'project.godot'))) {
-    return { ok: false, message: 'Selected folder has no project.godot.' }
-  }
-
-  const current = readOverride(root)
-  const overridePath = join(root, OVERRIDE_FILE_NAME)
-
-  if (current.error !== '' && existsSync(overridePath)) {
-    return { ok: false, message: current.error }
-  }
-
-  const next: Partial<ProjectConfig> = { ...current.override }
+): { next: Partial<ProjectConfig> } | { error: string } {
+  const next: Partial<ProjectConfig> = { ...currentOverride }
 
   for (const key of PROJECT_KEYS) {
     if (!(key in values)) continue
@@ -145,18 +164,58 @@ export function saveProjectOverride(
     }
 
     if (key === 'webOutputDir' && !isSafeRelativeDir(trimmed)) {
-      return {
-        ok: false,
-        message: 'Web output folder must be inside the project (no absolute path, no "..").',
-      }
+      return { error: 'Web output folder must be inside the project (no absolute path, no "..").' }
     }
 
     next[key] = trimmed
   }
 
-  writeFileSync(overridePath, serializeOverride(next), 'utf8')
+  return { next }
+}
+
+export function saveProjectOverride(
+  root: string,
+  values: Partial<ProjectConfig>,
+): { ok: boolean; message: string } {
+  if (!existsSync(join(root, 'project.godot'))) {
+    return { ok: false, message: 'Selected folder has no project.godot.' }
+  }
+
+  const current = readOverride(root)
+  const overridePath = join(root, OVERRIDE_FILE_NAME)
+
+  if (current.error !== '' && existsSync(overridePath)) {
+    return { ok: false, message: current.error }
+  }
+
+  const applied = applyOverrideValues(current.override, values)
+  if ('error' in applied) return { ok: false, message: applied.error }
+
+  writeFileSync(overridePath, serializeOverride(applied.next), 'utf8')
 
   return { ok: true, message: 'Project settings saved.' }
+}
+
+export async function saveProjectOverrideToStorage(
+  root: string,
+  values: Partial<ProjectConfig>,
+  storage: OverrideStorage,
+): Promise<{ ok: boolean; message: string }> {
+  if (!existsSync(join(root, 'project.godot'))) {
+    return { ok: false, message: 'Selected folder has no project.godot.' }
+  }
+
+  const stored = await storage.get(projectOverrideKey(root))
+  const current = parseStoredOverride(stored)
+  if (current.error !== '') return { ok: false, message: current.error }
+
+  const merged = readOverrideMerged(root, stored)
+  const applied = applyOverrideValues(merged.override, values)
+  if ('error' in applied) return { ok: false, message: applied.error }
+
+  await storage.set(projectOverrideKey(root), serializeOverride(applied.next))
+
+  return { ok: true, message: ONE_WAY_SAVE_MESSAGE }
 }
 
 export function snapshotCtxFor(root: string): { ctx: SnapshotCtx | null; error: string } {

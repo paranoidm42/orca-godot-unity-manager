@@ -1,8 +1,7 @@
 import { execFile, spawn, type ChildProcess, type ChildProcessByStdio } from 'node:child_process'
-import { findOwnTunnelPid, processListArgs } from './tunnelOrphan'
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import type { Readable } from 'node:stream'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
@@ -19,14 +18,13 @@ import type {
   ProjectEntry,
   ProjectResolution,
   SaveResult,
-  SshTestResult,
   ToolsInfo,
   WebBuildJob,
   WebResult,
   WebState
 } from './protocol'
 import { backupDir, ensureIgnoredDir } from './savedata'
-import { explainFailure, webPresetHint, WEB_TEMPLATES_HINT } from './diagnostics'
+import { explainFailure, webPresetHint, WEB_TEMPLATES_HINT, logcatForEngine, PACKAGE_RE } from './diagnostics'
 import { addRun, compareRun, loadRuns, saveRuns, summarizeRun } from './fpsHistory'
 import { formatOrphans, orphanCommand, parseOrphans } from './leftovers'
 import { describeArtifact, parsePresetInfo, signerKind, signingWarning } from './artifact'
@@ -39,38 +37,111 @@ import {
   parseGodotPerfFps,
   shouldSampleFps
 } from './performance'
-import { createCommandRunner, createDetectorDeps, nodeDirLister, nodeFileReader } from './nodeAdapters'
-import { selectRemoteProvider, type RemoteOps, type RemoteProvider } from './remoteProvider'
+import { createCommandRunner, createDetectorDeps, nodeDirLister, nodeFileReader, nodeIsUnityPid, nodeKillProcessTree, nodePathEnv, nodePidAlive, nodeUnityBuildRun, nodeUnityCliRun, nodeUnityLockHeld } from './nodeAdapters'
+import { createUnityBuild } from './engines/unity/unityBuild'
+import { createUnityEditor } from './engines/unity/unityEditor'
+import { parsePlayerSettings, playerSettingsPath } from './engines/unity/projectSettings'
+import { createUnityCli } from './engines/unity/unityCli'
+import { createUnityProjects } from './engines/unity/unityProjects'
+import { createUnityPackages } from './engines/unity/unityPackages'
 import { AdbDeviceProvider, parseAdbDevices, resolveAndroidDevice } from './deviceProvider'
 import { createDeviceHosts, type HostsSaved } from './deviceHosts'
 import { createDeviceUpload, findLocalFiles } from './deviceUpload'
+import { createDeviceWireless } from './deviceWireless'
+import { createSavedPhones, dropDuplicateDevices } from './savedPhones'
 import { createMirrors, defaultExec } from './mirror'
 import { createGitRepo } from './gitRepo.ts'
 import { createServerSsh } from './serverSsh.ts'
-import { pickFolder, rememberProject, resolvePicked } from './projectPicker'
+import { activeProject, pickFile, pickFolder, rememberProject, resolvePicked } from './projectPicker'
+import { detectEngines, parseProjectEngines, suggestRoots, PROJECT_ENGINES_KEY } from './engines/engine'
+import { createProjectRegistry } from './projectRegistry'
+import { createProjectTrash } from './projectTrash'
 import { createSaveOps, type SaveOps } from './saveOps'
 import { detectTests, testArgs } from './testRunner'
-import { detectTools, type ToolDetection, type ToolName } from './toolDetector'
+import { detectTools, listGodots, type ToolDetection, type ToolName } from './toolDetector'
 import { createPrereqs } from './prereqs'
 import { createSkillInstaller } from './skillInstaller'
-import { installServerSkill } from './skillRemote'
-import { pressDeviceKey } from './deviceKeys'
-import { isSerial, touchArgs } from './deviceScreen'
-import { downscalePng } from './pngDownscale'
-import { createScreenStream } from './screenStream'
+import { installServerSkill, serverSkillStatus } from './skillRemote'
+import { ADDED_GODOTS_KEY, createGodotVersions, normalizeAddedGodots } from './godotVersions'
 import { resolveTools, PROJECT_DEFAULTS, type ProjectConfig } from './configResolver'
-import { discoverProject, loadProjectConfig, saveProjectOverride } from './projectService'
+import { discoverProject, loadProjectConfig, projectOverrideKey, saveProjectOverride, saveProjectOverrideToStorage } from './projectService'
+import { artifactFileName, resolveOutputDir } from './artifactName'
+import { createImportCache, type ImportCache } from './importCache'
+import { createAutoImport, type AutoImport } from './autoImport'
+import { createUnityPlay, type UnityPlay, type PlayOrientation } from './engines/unity/unityPlay'
+import { releasePlayEditors } from './engines/unity/playCopy'
+import { createUnityAutoPrepare, type UnityAutoPrepare } from './engines/unity/autoPrepare'
+import { createGodotRequirements, defaultGodotDataDir, templateGroupPresent } from './engines/godot/requirements'
+import { CANCELLABLE_WORK, CANCELLED_STDERR, cancelWork, currentWorkScope, isWorkCancelled, registerChild, runWithWorkScope } from './workScope'
 
 const SELECTED_PROJECT = 'selectedProject'
 const KEEP_AWAKE_KEY = 'keepAwakeOriginal'
 type OwnedChildProcess = ChildProcessByStdio<null, Readable, Readable>
-const owned = new Map<string, { child: OwnedChildProcess; process: GameProcess }>()
-let ownedTunnel: ChildProcess | null = null
-let adoptedPid: number | null = null
-let lastRemoteAvd: string | null = null
+const owned = new Map<string, { child: OwnedChildProcess; process: GameProcess; godotRoot?: string; godotExecutable?: string }>()
 let toolDetection: ToolDetection | null = null
 let saveOps: SaveOps | null = null
 let deviceHosts: ReturnType<typeof createDeviceHosts> | null = null
+let activeUnityBuild: ReturnType<typeof createUnityBuild> | null = null
+let autoImport: AutoImport | null = null
+let activeUnityPlay: UnityPlay | null = null
+let activeUnityAutoPrepare: UnityAutoPrepare | null = null
+let pendingUnityPlayRoot = ''
+let pendingUnityPlayOrientation: PlayOrientation | null = null
+// Test seams (same pattern as setGodotProcessLister): keep tests off the real home folder.
+let releasePlayEditorsImpl: typeof releasePlayEditors = releasePlayEditors
+export function setReleasePlayEditorsForTest(fn: typeof releasePlayEditors | null): void { releasePlayEditorsImpl = fn ?? releasePlayEditors }
+export function setActiveUnityPlayForTest(play: UnityPlay | null): void { activeUnityPlay = play }
+let oneWayMirrorChecker: ((root: string) => Promise<boolean>) | null = null
+const oneWayCache = new Map<string, { at: number; value: Promise<boolean> }>()
+export function setOneWayMirrorCheckerForTest(fn: ((root: string) => Promise<boolean>) | null): void { oneWayMirrorChecker = fn; oneWayCache.clear() }
+// Settings are read very often and every check starts a mutagen process, so an answer is kept for 15 s.
+async function isOneWayMirrorRoot(root: string): Promise<boolean> {
+  if (!oneWayMirrorChecker) return false
+  const hit = oneWayCache.get(root)
+  if (hit && Date.now() - hit.at < 15000) return hit.value
+  const value = oneWayMirrorChecker(root).catch(() => false)
+  oneWayCache.set(root, { at: Date.now(), value })
+  return value
+}
+const overrideStorage = (orca: OrcaWorkerApi) => ({
+  get: (key: string) => orca.storage.get(key),
+  set: async (key: string, value: unknown) => { await orca.storage.set(key, value as Parameters<typeof orca.storage.set>[1]) },
+})
+// Settles once the last finished import has stored its signature.
+let importRecorded: Promise<unknown> = Promise.resolve()
+
+function getImportCache(orca: OrcaWorkerApi): ImportCache {
+  return createImportCache({
+    get: (key) => orca.storage.get(key),
+    set: (key, value) => orca.storage.set(key, value as Parameters<typeof orca.storage.set>[1])
+  })
+}
+
+function getAutoImport(orca: OrcaWorkerApi): AutoImport {
+  autoImport ??= createAutoImport({
+    storage: {
+      get: (key) => orca.storage.get(key),
+      set: (key, value) => orca.storage.set(key, value as Parameters<typeof orca.storage.set>[1])
+    },
+    cache: getImportCache(orca),
+    activeGodotRoot: async () => {
+      const root = await activeRoot(orca)
+      return root && existsSync(join(root, 'project.godot')) ? root : ''
+    },
+    executable: async () => resolveGodotExecutable((await settings(orca)).godotExecutable),
+    isBusy: async () => {
+      if (godotBlocker() || godotJobs.size > 0) return true
+      try {
+        // Any Godot counts: agents run tests with `--path .`, which hides the project folder, and an import would disturb them.
+        return (await godotProcessList()).trim() !== ''
+      } catch {
+        return true
+      }
+    },
+    startImport: (root, exe) => startGodot(orca, 'import', root, exe)
+  })
+  return autoImport
+}
 const MAX_OWNED_PROCESSES = 20
 const OUTPUT_WINDOW_MS = 5000
 const MAX_ROUTINE_LINES_PER_WINDOW = 20
@@ -94,7 +165,12 @@ function gitBashPath(): string | undefined {
   return undefined
 }
 const SSH = process.platform === 'win32' ? 'C:\\Windows\\System32\\OpenSSH\\ssh.exe' : 'ssh'
-const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/
+function processListArgs(platform: string): string[] {
+  if (platform === 'win32') {
+    return ['-NoProfile', '-NonInteractive', '-Command', `Get-CimInstance Win32_Process -Filter "Name='ssh.exe'" | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }`]
+  }
+  return ['-axo', 'pid=,command=']
+}
 type Settings = {
   godotExecutable: string
   adbPath: string
@@ -103,10 +179,6 @@ type Settings = {
   packageName: string
   exportPreset: string
   webExportPreset: string
-  remoteEnabled: boolean
-  remoteDeviceTarget: string
-  remoteAvdName: string
-  remoteEmulatorBinary: string
 }
 
 const DEFAULTS: Settings = {
@@ -117,36 +189,12 @@ const DEFAULTS: Settings = {
   packageName: '',
   exportPreset: '',
   webExportPreset: '',
-  remoteEnabled: false,
-  remoteDeviceTarget: '',
-  remoteAvdName: '',
-  remoteEmulatorBinary: ''
 }
 
 type CommandResult = { code: number; stdout: string; stderr: string }
 type ScreenshotCapture = { code: number; image?: string; stderr: string; timedOut: boolean; tooLarge: boolean }
 type AndroidArtifact = 'apk' | 'aab'
 type OutputRateState = { windowStartedAt: number; routineLines: number; suppressedLines: number }
-
-export function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`
-}
-
-export function validateRemoteTarget(target: string): string | null {
-  const trimmed = target.trim()
-  if (!trimmed || !/^(?!-)[^\s\x00-\x1f]+$/.test(trimmed)) return null
-  return trimmed
-}
-
-export function validateRemoteBinary(binary: string): string | null {
-  const trimmed = binary.trim()
-  if (!trimmed || !/^[~A-Za-z0-9_./-]+$/.test(trimmed) || trimmed.includes('..')) return null
-  return trimmed
-}
-
-function formatRemoteBinary(bin: string): string {
-  return bin.startsWith('~/') ? `$HOME/${shellQuote(bin.slice(2))}` : shellQuote(bin)
-}
 
 export function appendBoundedOutput(current: string, chunk: string, limit = MAX_COMMAND_OUTPUT_CHARS): string {
   const marker = '[... earlier output truncated ...]\n'
@@ -294,6 +342,8 @@ export function run(
   onOutput?: (stream: 'stdout' | 'stderr', chunk: string) => void,
   env?: NodeJS.ProcessEnv
 ): Promise<CommandResult> {
+  const scope = currentWorkScope()
+  if (scope?.cancelled) return Promise.resolve({ code: -1, stdout: '', stderr: CANCELLED_STDERR })
   return new Promise((resolveResult) => {
     let child: OwnedChildProcess
     try {
@@ -319,8 +369,9 @@ export function run(
       if (settled) return
       settled = true
       cleanup()
-      resolveResult(result)
+      resolveResult(scope?.cancelled ? { code: -1, stdout: result.stdout, stderr: CANCELLED_STDERR } : result)
     }
+    registerChild(child)
     const onStdout = (data: Buffer) => {
       const text = data.toString()
       stdout = appendBoundedOutput(stdout, text)
@@ -416,6 +467,9 @@ function getDeviceHosts(orca: OrcaWorkerApi): ReturnType<typeof createDeviceHost
     async ssh(target, command) {
       return run(SSH, ['-T', '-n', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '--', target, command], undefined, 30000)
     },
+    async sshConfig(target) {
+      return run(SSH, ['-G', '--', target], undefined, 10000)
+    },
     async adb(args) {
       const config = await settings(orca)
       return run(config.adbPath, args, undefined, 20000)
@@ -435,70 +489,24 @@ function getDeviceHosts(orca: OrcaWorkerApi): ReturnType<typeof createDeviceHost
       } catch {}
     },
     portOpen: isPortOpen,
+    now: () => Date.now(),
     delay(ms) {
       return new Promise<void>((resolveDelay) => setTimeout(resolveDelay, ms))
     },
     async load() {
       const stored = await orca.storage.get('deviceHosts')
-      const value = (
+      return (
         stored &&
         typeof stored === 'object' &&
         Array.isArray((stored as { hosts?: unknown }).hosts) &&
         Array.isArray((stored as { links?: unknown }).links)
       ) ? stored as unknown as HostsSaved : { hosts: [], links: [] }
-      const config = await settings(orca)
-      const target = config.remoteEnabled ? validateRemoteTarget(config.remoteDeviceTarget) : null
-      if (target && !value.hosts.includes(target)) {
-        return { ...value, hosts: [target, ...value.hosts] }
-      }
-      return value
     },
     async save(value) {
       await orca.storage.set('deviceHosts', value as unknown as Parameters<typeof orca.storage.set>[1])
     }
   })
   return deviceHosts
-}
-
-export function trackOwnedTunnel(child: ChildProcess, onError?: (error: Error) => void): void {
-  adoptedPid = null
-  ownedTunnel = child
-  child.once('close', () => {
-    if (ownedTunnel === child) ownedTunnel = null
-  })
-  child.once('error', (error) => {
-    if (ownedTunnel === child) ownedTunnel = null
-    onError?.(error)
-  })
-}
-
-export function stopOwnedTunnel(): boolean {
-  const child = ownedTunnel
-  const pid = adoptedPid
-  ownedTunnel = null
-  adoptedPid = null
-  if (child && child.exitCode === null && child.signalCode === null) {
-    child.kill()
-    return true
-  }
-  if (pid === null) return false
-  try {
-    process.kill(pid)
-    return true
-  } catch {
-    return false
-  }
-}
-
-export function isOwnedTunnelRunning(): boolean {
-  if (ownedTunnel && ownedTunnel.exitCode === null && ownedTunnel.signalCode === null) return true
-  if (adoptedPid !== null) {
-    try {
-      process.kill(adoptedPid, 0)
-      return true
-    } catch {}
-  }
-  return false
 }
 
 function killWithFallback(child: ChildProcess, graceMs = 1500): void {
@@ -595,10 +603,6 @@ async function rawSettings(orca: OrcaWorkerApi): Promise<Settings> {
   const result = { ...DEFAULTS }
   for (const key of Object.keys(DEFAULTS) as Array<keyof Settings>) {
     const value = stored[key]
-    if (key === 'remoteEnabled') {
-      if (typeof value === 'boolean') result.remoteEnabled = value
-      continue
-    }
     if (typeof value === 'string') {
       (result as unknown as Record<string, string>)[key] = value
     }
@@ -624,13 +628,22 @@ async function toolsInfo(orca: OrcaWorkerApi, rescan = false): Promise<ToolsInfo
   return result
 }
 
-async function settings(orca: OrcaWorkerApi): Promise<Settings> {
+async function perProjectGodot(orca: OrcaWorkerApi): Promise<string> {
+  // Called by settings() all the time: read storage instead of resolving projects, which starts git.
+  const root = await orca.storage.get(SELECTED_PROJECT)
+  if (typeof root !== 'string' || !root) return ''
+  const stored = await orca.storage.get(`godotExecutable:${root}`)
+  return typeof stored === 'string' && stored.trim() !== '' && existsSync(stored.trim()) ? stored.trim() : ''
+}
+
+async function settings(orca: OrcaWorkerApi, skipPerProject = false): Promise<Settings> {
   const raw = await rawSettings(orca)
   const detected = await detectedTools()
   const r = resolveTools({ godot: raw.godotExecutable, adb: raw.adbPath, scrcpy: raw.scrcpyPath }, detected, existsSync)
+  const perProject = skipPerProject ? '' : await perProjectGodot(orca)
   return {
     ...raw,
-    godotExecutable: r.godot.path,
+    godotExecutable: perProject || r.godot.path,
     adbPath: r.adb.path,
     scrcpyPath: r.scrcpy.path
   }
@@ -644,29 +657,17 @@ function resolveGodotExecutable(configured?: string): string {
 function godotLaunchError(configured?: string): string {
   const trimmed = configured?.trim() ?? ''
   if (trimmed) {
-    return `Godot executable not found at ${trimmed}. Fix the path in Settings > Global Tools or press Auto-Detect Tools.`
+    return `Godot executable not found at ${trimmed}. Fix the path in Global settings or press Auto-Detect Tools.`
   }
-  return 'Godot executable not found. Press Auto-Detect Tools in Settings > Global Tools or set the path.'
-}
-
-function hasGodotProject(path: string): boolean {
-  return Boolean(path) && existsSync(join(path, 'project.godot'))
+  return 'Godot executable not found. Press Auto-Detect Tools in Global settings or set the path.'
 }
 
 function basename(path: string): string {
   return path.split(/[\\/]/).pop() || path
 }
 
-function parseGitWorktrees(stdout: string): Array<{ path: string; branch: string }> {
-  return stdout.split(/\r?\n(?=worktree )/).flatMap((chunk) => {
-    const path = chunk.match(/^worktree (.+)$/m)?.[1]
-    const branch = chunk.match(/^branch refs\/heads\/(.+)$/m)?.[1] ?? ''
-    return path ? [{ path, branch }] : []
-  })
-}
-
 async function resolveProjects(orca: OrcaWorkerApi): Promise<ProjectResolution> {
-  return resolvePicked(orca.storage, (cmd, args) => run(cmd, args), (await settings(orca)).defaultProjectRoot.trim())
+  return resolvePicked(orca.storage, (cmd, args) => run(cmd, args), (await settings(orca, true)).defaultProjectRoot.trim())
 }
 
 function getSummary(text: string): GodotSummary {
@@ -704,7 +705,7 @@ async function projectState(root: string): Promise<GodotProjectState> {
 }
 
 async function activeRoot(orca: OrcaWorkerApi): Promise<string> {
-  return (await resolveProjects(orca)).activePath
+  return activeProject(orca.storage, (await settings(orca, true)).defaultProjectRoot.trim())
 }
 
 async function projectConfigInfo(orca: OrcaWorkerApi): Promise<ProjectConfigInfo> {
@@ -716,6 +717,10 @@ async function projectConfigInfo(orca: OrcaWorkerApi): Promise<ProjectConfigInfo
     webPreset: stored.webExportPreset
   }
   if (root) {
+    if (await isOneWayMirrorRoot(root)) {
+      const stored = await orca.storage.get(projectOverrideKey(root)).catch(() => null)
+      return loadProjectConfig(root, legacy, stored)
+    }
     return loadProjectConfig(root, legacy)
   }
   const sources = Object.fromEntries(
@@ -737,15 +742,6 @@ async function projectConfigInfo(orca: OrcaWorkerApi): Promise<ProjectConfigInfo
 
 async function projectValues(orca: OrcaWorkerApi): Promise<ProjectConfig> {
   return (await projectConfigInfo(orca)).values
-}
-
-async function migrateRemoteEnabled(orca: OrcaWorkerApi): Promise<void> {
-  if (typeof await orca.storage.get('remoteMigrated') === 'string') return
-  const raw = await rawSettings(orca)
-  if (!raw.remoteEnabled && raw.remoteDeviceTarget.trim() !== '') {
-    await orca.settings.set('remoteEnabled', true)
-  }
-  await orca.storage.set('remoteMigrated', '1')
 }
 
 async function inspect(orca: OrcaWorkerApi): Promise<GodotProjectState> {
@@ -791,7 +787,7 @@ async function startOwned(
   showWindow = false // a GUI window started with windowsHide can stay invisible on Windows
 ): Promise<GameProcess> {
   if (owned.has(id)) throw new Error(`${label} is already running`)
-  if (owned.size >= MAX_OWNED_PROCESSES) throw new Error('The maximum number of active Godot Builder processes is already running.')
+  if (owned.size >= MAX_OWNED_PROCESSES) throw new Error('The maximum number of active Godot/Unity Manager processes is already running.')
   let child: OwnedChildProcess
   try {
     child = spawn(cmd, args, { cwd, windowsHide: !showWindow, stdio: ['ignore', 'pipe', 'pipe'], env: childEnv() })
@@ -800,6 +796,7 @@ async function startOwned(
   }
   const process: GameProcess = { id, label, status: 'running', fpsSamples: [] }
   owned.set(id, { child, process })
+  registerChild(child)
   let testOutput = ''
   let lastFpsSampleAt: number | null = null
   const filter = createOutputFilter()
@@ -894,34 +891,95 @@ async function startOwned(
   return process
 }
 
+type GodotMode = 'gles3' | 'vulkan' | 'editor' | 'import'
+const GODOT_LABELS: Record<GodotMode, string> = { gles3: 'GLES3 Play', vulkan: 'Vulkan Play', editor: 'Godot Editor', import: 'Import Project' }
+
 async function startGodot(
   orca: OrcaWorkerApi,
-  mode: 'gles3' | 'vulkan' | 'editor' | 'import',
+  mode: GodotMode,
   root: string,
   executable: string,
-  imported = false
+  imported = false,
+  onFailed?: (message: string) => void | Promise<void>
 ): Promise<OperationResult> {
-  // Always import first: synced/pulled assets keep a stale .godot cache (old meshes, "invalid UID"); a no-change import takes ~8 s.
+  const id = `godot-${mode}`
+  const label = GODOT_LABELS[mode]
+  if (owned.has(id)) return { ok: false, message: `${label} is already running.` }
+  // Free hidden Unity Play Editors (each can hold ~GBs) before a non-import
+  // Godot launch, unless a Unity Play is actively syncing/building/running
+  // its editor flow (phase other than 'run'); during 'run' the editor is idle.
+  if (mode !== 'import') {
+    const j = activeUnityPlay?.job()
+    const unityBusy = !!j && (j.phase === 'sync' || j.phase === 'unity' || j.phase === 'build')
+    if (!unityBusy) await releasePlayEditorsImpl().catch(() => {})
+  }
+  const fail = async (message: string): Promise<OperationResult> => {
+    output(orca, id, 'system', message)
+    await onFailed?.(message)
+    return { ok: false, message }
+  }
+  // Import first only when the cache is stale: synced/pulled assets keep a stale .godot cache (old meshes, "invalid UID").
   if (!imported && (mode === 'gles3' || mode === 'vulkan')) {
-    const first = await startGodot(orca, 'import', root, executable)
-    if (!first.ok) return first
-    owned.get('godot-import')?.child.once('close', (code) => {
-      if (code === 0) void startGodot(orca, mode, root, executable, true)
+    const cache = getImportCache(orca)
+    await importRecorded
+    const runningImport = owned.get('godot-import')
+    if (!runningImport && !(await cache.needsImport(root, executable).catch(() => true))) {
+      output(orca, id, 'system', `Import skipped: project assets unchanged (${label}).`)
+      return startGodot(orca, mode, root, executable, true, onFailed)
+    }
+    const first = runningImport
+      ? { ok: true, message: 'Import already running.' }
+      : await startGodot(orca, 'import', root, executable)
+    if (!first.ok) return fail(`${label} did not start: project import failed to start (${first.message}).`)
+    const importChild = owned.get('godot-import')?.child
+    if (!importChild) return fail(`${label} did not start: project import is not running.`)
+    importChild.once('close', (code) => {
+      void (async () => {
+        if (code !== 0) {
+          await fail(`${label} did not start: project import exited with code ${code ?? -1}.`)
+          return
+        }
+        if (runningImport) {
+          // That import may belong to another project or predate newer edits, so check again.
+          await startGodot(orca, mode, root, executable, false, onFailed)
+          return
+        }
+        const second = await startGodot(orca, mode, root, executable, true)
+        if (!second.ok) {
+          // startOwned failures already output on this id; the already-running early return does not.
+          if (second.message === `${label} is already running.`) output(orca, id, 'system', second.message)
+          await onFailed?.(second.message)
+        }
+      })().catch((error) => output(orca, id, 'system', `${label}: ${error instanceof Error ? error.message : String(error)}`))
     })
     return { ...first, message: `Importing the project first; Play starts when it finishes.` }
   }
-  const id = `godot-${mode}`
   const args = ['--path', root]
-  const labels = { gles3: 'GLES3 Play', vulkan: 'Vulkan Play', editor: 'Godot Editor', import: 'Import Project' }
   if (mode === 'gles3') args.push('--rendering-method', 'gl_compatibility')
   // Without this, Vulkan Play inherits a gl_compatibility project default and runs OpenGL.
   if (mode === 'vulkan') args.push('--rendering-method', 'forward_plus')
   if (mode === 'editor') args.push('--editor')
   if (mode === 'import') args.push('--headless', '--editor', '--import', '--quit')
+  const cache = getImportCache(orca)
+  const beforeImport = mode === 'import' ? await cache.scan(root, executable).catch(() => null) : null
   try {
-    return { ok: true, message: `${labels[mode]} started`, process: await startOwned(orca, id, labels[mode], executable, args, root, false, mode !== 'import') }
+    const process = await startOwned(orca, id, label, executable, args, root, false, mode !== 'import')
+    if (mode === 'gles3' || mode === 'vulkan') {
+      const entry = owned.get(id)
+      if (entry) { entry.godotRoot = root; entry.godotExecutable = executable }
+    }
+    if (mode === 'import' && beforeImport) {
+      owned.get(id)?.child.once('close', (code) => {
+        if (code === 0) importRecorded = cache.record(root, executable, beforeImport).catch(() => {})
+      })
+    }
+    return { ok: true, message: `${label} started`, process }
   } catch (error) {
-    return { ok: false, message: `Could not start Godot: ${error instanceof Error ? error.message : String(error)}` }
+    const message = `Could not start Godot: ${error instanceof Error ? error.message : String(error)}`
+    output(orca, id, 'system', message)
+    // The post-import caller reports the failure that this throw caused.
+    if (!imported) await onFailed?.(message)
+    return { ok: false, message }
   }
 }
 
@@ -934,9 +992,11 @@ async function runGodot(orca: OrcaWorkerApi, mode: 'gles3' | 'vulkan' | 'editor'
   return startGodot(orca, mode, root, executable)
 }
 
-async function restartGles3(orca: OrcaWorkerApi): Promise<OperationResult> {
-  const current = owned.get('godot-gles3')
-  if (!current) return { ok: false, message: 'GLES3 Play is not running.' }
+async function restartGodot(orca: OrcaWorkerApi): Promise<OperationResult> {
+  const running = (['gles3', 'vulkan'] as const).find((mode) => owned.has(`godot-${mode}`))
+  if (!running) return { ok: false, message: 'No Godot game is running.' }
+  const label = GODOT_LABELS[running]
+  const current = owned.get(`godot-${running}`)!
   const stopped = await new Promise<boolean>((resolveStopped) => {
     const timer = setTimeout(() => resolveStopped(false), 10000)
     current.child.once('close', () => {
@@ -945,8 +1005,13 @@ async function restartGles3(orca: OrcaWorkerApi): Promise<OperationResult> {
     })
     killWithFallback(current.child)
   })
-  if (!stopped) return { ok: false, message: 'GLES3 Play did not stop; restart cancelled.' }
-  return runGodot(orca, 'gles3')
+  if (!stopped) return { ok: false, message: `${label} did not stop; restart cancelled.` }
+  if (current.godotRoot && current.godotExecutable) {
+    const executable = resolveGodotExecutable(current.godotExecutable)
+    if (!executable) return { ok: false, message: godotLaunchError(current.godotExecutable) }
+    return startGodot(orca, running, current.godotRoot, executable)
+  }
+  return runGodot(orca, running)
 }
 
 async function runTests(orca: OrcaWorkerApi, suite: string): Promise<OperationResult> {
@@ -972,10 +1037,6 @@ async function runTests(orca: OrcaWorkerApi, suite: string): Promise<OperationRe
   }
 }
 
-function gdUnitArgs(root: string, suite: string): string[] {
-  return testArgs('gdunit4', root, suite) ?? []
-}
-
 async function freshRun(orca: OrcaWorkerApi, confirmed: boolean, files: string[]): Promise<SaveResult> {
   const ops = getSaveOps(orca)
   const root = await activeRoot(orca)
@@ -985,12 +1046,17 @@ async function freshRun(orca: OrcaWorkerApi, confirmed: boolean, files: string[]
   if (!executable) return { ok: false, message: `Fresh Run could not start: ${godotLaunchError(config.godotExecutable)} No files were changed.` }
   const prepared = await ops.freshRunPrepare(files, confirmed)
   if (!prepared.ok) return prepared
-  const started = await startGodot(orca, 'gles3', root, executable)
+  let undone: SaveResult | null = null
+  const started = await startGodot(orca, 'gles3', root, executable, false, async () => {
+    if (!prepared.safetyId) return
+    undone = await ops.undoFreshRun(prepared.safetyId, root)
+    output(orca, 'godot-gles3', 'system', undone.message)
+  })
   if (!started.ok) {
-    const undone = prepared.safetyId ? await ops.undoFreshRun(prepared.safetyId) : null
+    undone ??= prepared.safetyId ? await ops.undoFreshRun(prepared.safetyId, root) : null
     return { ok: false, message: `Fresh Run launch failed: ${started.message}${undone ? ` ${undone.message}` : ''}`, save: undone?.save ?? prepared.save, safetyId: prepared.safetyId }
   }
-  return { ok: true, message: `Fresh Run started. ${prepared.message}`, save: await ops.inspect(), safetyId: prepared.safetyId }
+  return { ok: true, message: `Fresh Run: ${started.message} ${prepared.message}`, save: await ops.inspect(), safetyId: prepared.safetyId }
 }
 
 
@@ -999,8 +1065,20 @@ async function stopOwned(orca: OrcaWorkerApi, id: string): Promise<OperationResu
   const item = owned.get(id)
   if (!item) return { ok: false, message: 'No owned child process with that id is running.' }
   killWithFallback(item.child)
-  output(orca, id, 'system', 'Stop requested for the process started by Godot Builder.')
+  output(orca, id, 'system', 'Stop requested for the process started by Godot/Unity Manager.')
   return { ok: true, message: `Stop requested: ${item.process.label}` }
+}
+
+export function unityPlayOrientation(root: string): PlayOrientation {
+  let orientation: string | null = null
+  try { orientation = /defaultScreenOrientation:\s*(\S+)/.exec(readFileSync(playerSettingsPath(root), 'utf8'))?.[1] ?? null } catch { orientation = null }
+  // Unity ScreenOrientation: 0 Portrait, 1 PortraitUpsideDown, 2/3 landscape, 4 auto.
+  return orientation === '0' || orientation === '1' || /portrait/i.test(orientation ?? '') ? 'portrait' : 'landscape'
+}
+
+export function unityPlayWindowSize(root: string, override?: PlayOrientation | null): { width: number; height: number } {
+  const o = override === 'portrait' || override === 'landscape' ? override : unityPlayOrientation(root)
+  return o === 'portrait' ? { width: 540, height: 960 } : { width: 1280, height: 720 }
 }
 
 async function isPortOpen(port: number): Promise<boolean> {
@@ -1015,203 +1093,47 @@ async function isPortOpen(port: number): Promise<boolean> {
   })
 }
 
-async function adoptOrphanTunnel(target: string | null): Promise<void> {
-  if (ownedTunnel && ownedTunnel.exitCode === null && ownedTunnel.signalCode === null) return
-  // Assign only once the answer is known: status queries run concurrently and must not see a temporary null.
-  let found: number | null = null
-  if (target && await isPortOpen(5555)) {
-    try {
-      const result = process.platform === 'win32'
-        ? await run(PS, processListArgs('win32'), undefined, 8000)
-        : await run('ps', processListArgs(process.platform), undefined, 8000)
-      found = findOwnTunnelPid(result.stdout, target)
-    } catch {}
-  }
-  adoptedPid = found
-}
-
 async function androidState(
   orca: OrcaWorkerApi,
-  serial?: string,
-  options?: { includeRemote?: boolean }
+  serial?: string
 ): Promise<AndroidState> {
-  const includeRemote = options?.includeRemote ?? true
   const config = await settings(orca)
-  const remote = await getRemote(orca)
   const adb = new AdbDeviceProvider(createCommandRunner(run), config.adbPath)
   // A restarted adb server forgets connected device-server phones.
-  await getDeviceHosts(orca).restore().catch(() => false)
-  let [listing, status] = await Promise.all([
-    adb.listDevices(),
-    includeRemote
-      ? remote.status()
-      : remote.enabled
-        ? Promise.resolve({ enabled: true, configured: validateRemoteTarget(config.remoteDeviceTarget) !== null, avd: lastRemoteAvd, tunnelRunning: false, tunnelOwned: isOwnedTunnelRunning() })
-        : remote.status()
-  ])
-  const tunnelRunning = remote.enabled ? (includeRemote ? status.tunnelRunning : await isPortOpen(5555)) : false
-  // adb only scans for emulators when its server starts, so one reached through a later tunnel stays invisible.
-  if (tunnelRunning && listing.ok && !listing.devices.some((device) => device.serial === 'emulator-5554' || device.serial === '127.0.0.1:5555')) {
-    await run(config.adbPath, ['connect', '127.0.0.1:5555'], undefined, 5000).catch(() => undefined)
-    listing = await adb.listDevices()
-  }
-  // Once adb finds the emulator by itself, our connect entry is the same phone a second time.
-  if (tunnelRunning && listing.devices.some((device) => device.serial === 'emulator-5554' && device.state === 'device') && listing.devices.some((device) => device.serial === '127.0.0.1:5555')) {
-    await run(config.adbPath, ['disconnect', '127.0.0.1:5555'], undefined, 5000).catch(() => undefined)
-    listing = await adb.listDevices()
-  }
-  if (tunnelRunning && listing.devices.some((d) => d.state === 'offline')) {
-    await run(config.adbPath, ['reconnect', 'offline'], undefined, 5000).catch(() => undefined)
-    listing = await adb.listDevices()
-  }
-  const devices = listing.devices
+  // An unreachable server takes over 10 s to give up, so the list does not wait for it; the panel's restore timer refreshes later.
+  const dh = getDeviceHosts(orca)
+  if (dh.restorePending()) await Promise.race([dh.restore().catch(() => false), new Promise((done) => setTimeout(done, 1500))])
+  const listing = await adb.listDevices()
+  // A paired phone can appear twice (adb's own adb-<id>-… and our IP:port connection); show it once.
+  const mdnsText = await run(config.adbPath, ['mdns', 'services'], undefined, 8000).then((r) => `${r.stdout}\n${r.stderr}`).catch(() => '')
+  const devices = dropDuplicateDevices(listing.devices, mdnsText, serial)
   const activeDevice = resolveAndroidDevice(devices, serial) ?? resolveAndroidDevice(devices)
   const awakeValue = activeDevice ? await orca.storage.get(`${KEEP_AWAKE_KEY}:${activeDevice.serial}`) : null
+  const root = await activeRoot(orca).catch(() => '')
+  let hasApk = false; let hasAppId = false
+  if (root) {
+    const rememberedApk = await orca.storage.get(`lastApk:${root}`).catch(() => null)
+    hasApk = typeof rememberedApk === 'string' && rememberedApk.trim() !== '' && existsSync(rememberedApk)
+    if (isUnityRoot(root)) {
+      const stored = await orca.storage.get(`lastAppId:${root}`).catch(() => null)
+      const player = parsePlayerSettings((() => { try { return readFileSync(playerSettingsPath(root), 'utf8') } catch { return null } })())
+      const pkg = typeof stored === 'string' && stored.trim() ? stored.trim() : player?.androidPackage ?? ''
+      hasAppId = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(pkg)
+    } else {
+      hasAppId = PACKAGE_RE.test((await projectValues(orca).catch(() => ({ androidPackage: '' }))).androidPackage ?? '')
+    }
+  }
   return {
     connected: listing.ok && devices.some((device) => device.state === 'device'),
     devices,
-    tunnelRunning,
-    tunnelOwned: status.tunnelOwned,
-    remoteEnabled: remote.enabled,
-    remoteConfigured: status.configured,
-    remoteAvd: status.avd,
     scrcpyAvailable: config.scrcpyPath !== '',
     keepAwake: typeof awakeValue === 'string',
     adbFound: config.adbPath !== '' && existsSync(config.adbPath),
-    godotFound: resolveGodotExecutable(config.godotExecutable) !== ''
+    templatesMissing: isUnityRoot(root) ? null : (!defaultGodotDataDir(childEnv()) ? null : !templateGroupPresent(defaultGodotDataDir(childEnv()), 'android')),
+    godotFound: resolveGodotExecutable(config.godotExecutable) !== '',
+    hasApk,
+    hasAppId
   }
-}
-
-export async function testSshConnection(
-  config: Pick<Settings, 'remoteDeviceTarget' | 'remoteEmulatorBinary'>,
-  runner: typeof run = run
-): Promise<SshTestResult> {
-  const target = validateRemoteTarget(config.remoteDeviceTarget)
-  if (!target) {
-    return {
-      ok: false,
-      target: '',
-      reachable: false,
-      binaryFound: null,
-      message: 'Set Remote SSH target in Settings (e.g. user@10.0.0.5).'
-    }
-  }
-  const bin = validateRemoteBinary(config.remoteEmulatorBinary)
-  const command = bin
-    ? `echo ok; if test -x ${formatRemoteBinary(bin)}; then echo EMULATOR_OK; else echo EMULATOR_MISSING; fi`
-    : 'echo ok'
-  const result = await runner(SSH, ['-T', '-n', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '--', target, command], undefined, 10000)
-  const reachable = result.code === 0 && /^ok\r?$/m.test(result.stdout)
-  const binaryFound = reachable && bin ? /EMULATOR_OK/.test(result.stdout) : null
-  const raw = (result.stderr.trim() || result.stdout.trim())
-  if (!reachable) {
-    const hint = explainFailure(raw) ?? {
-      title: 'SSH test failed',
-      what: `ssh exited with code ${result.code}.`,
-      todo: `Run ssh ${target} echo ok in a terminal to see the full error.`,
-      raw: raw.slice(0, 2000)
-    }
-    return { ok: false, target, reachable: false, binaryFound: null, message: `SSH test failed: ${hint.title}.`, hint }
-  }
-  if (binaryFound === false) {
-    const hint = { ...explainFailure('EMULATOR_MISSING')!, raw: `test -x ${bin} failed on ${target}` }
-    return { ok: false, target, reachable: true, binaryFound: false, message: `SSH works, but the emulator binary ${bin} is not executable on ${target}.`, hint }
-  }
-  return {
-    ok: true,
-    target,
-    reachable: true,
-    binaryFound,
-    message: binaryFound ? `SSH works and the emulator binary exists on ${target}.` : `SSH works on ${target}.`
-  }
-}
-
-async function androidTunnel(orca: OrcaWorkerApi, action: 'start' | 'stop' | 'restart'): Promise<AndroidResult> {
-  const config = await settings(orca)
-  await adoptOrphanTunnel(validateRemoteTarget(config.remoteDeviceTarget))
-  if (action === 'stop') {
-    const stopped = stopOwnedTunnel()
-    return {
-      ok: true,
-      message: stopped ? 'Godot Builder ADB tunnel stopped.' : 'No Godot Builder-owned ADB tunnel is running; existing tunnels were left untouched.',
-      state: await androidState(orca)
-    }
-  }
-  const target = validateRemoteTarget(config.remoteDeviceTarget)
-  if (!target) return { ok: false, message: 'Set a remote device target in Settings.', state: await androidState(orca) }
-  let stoppedOwned = false
-  if (action === 'restart') stoppedOwned = stopOwnedTunnel()
-  for (let attempt = 0; stoppedOwned && attempt < 10 && await isPortOpen(5555); attempt += 1) {
-    await new Promise((resolveResult) => setTimeout(resolveResult, 300))
-  }
-  if (await isPortOpen(5555)) {
-    const message = action === 'restart'
-      ? 'Cannot restart the ADB tunnel because port 5555 is still occupied; the existing tunnel was left untouched.'
-      : 'An ADB tunnel is already listening; Godot Builder did not start or claim it.'
-    return { ok: action === 'start', message, state: await androidState(orca) }
-  }
-  const child = spawn(SSH, [
-    '-N', '-L', '127.0.0.1:5554:127.0.0.1:5554', '-L', '127.0.0.1:5555:127.0.0.1:5555',
-    '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3', '-o', 'ExitOnForwardFailure=yes',
-    '-o', 'BatchMode=yes', '--', target
-  ], { detached: true, stdio: 'ignore', windowsHide: true, env: childEnv() })
-  trackOwnedTunnel(child, (error) => orca.log(`ADB tunnel process failed: ${error.message}`))
-  child.unref()
-  for (let attempt = 0; attempt < 10 && !(await isPortOpen(5555)); attempt++) {
-    await new Promise((resolveResult) => setTimeout(resolveResult, 300))
-  }
-  if (!isOwnedTunnelRunning() || !(await isPortOpen(5555))) {
-    stopOwnedTunnel()
-    const probe = await testSshConnection(config)
-    const message = probe.reachable
-      ? 'ADB tunnel failed to open port 5555 although SSH works; check that adb listens on 5555 on the remote host.'
-      : `ADB tunnel failed to open port 5555. ${probe.hint?.raw || probe.message}`
-    return { ok: false, message, state: await androidState(orca) }
-  }
-  return { ok: true, message: 'ADB tunnel active on 127.0.0.1:5555.', state: await androidState(orca) }
-}
-
-async function androidAvd(orca: OrcaWorkerApi, action: 'start' | 'stop'): Promise<AndroidResult> {
-  const config = await settings(orca)
-  const target = validateRemoteTarget(config.remoteDeviceTarget)
-  const avd = config.remoteAvdName.trim()
-  if (!target || !NAME_RE.test(avd)) return { ok: false, message: 'Configure a valid remote target and AVD name.', state: await androidState(orca) }
-  const quotedAvd = shellQuote(avd)
-  const pattern = shellQuote('[q]emu-system.*' + avd)
-  let cmd: string
-  if (action === 'start') {
-    const binary = validateRemoteBinary(config.remoteEmulatorBinary)
-    if (!binary) return { ok: false, message: 'Configure a valid remote emulator binary.', state: await androidState(orca) }
-    const bin = formatRemoteBinary(binary)
-    cmd = `if [ ! -x ${bin} ]; then echo "EMULATOR_MISSING: ${binary}" >&2; exit 3; fi; if ! pgrep -f ${pattern} >/dev/null; then rm -f ~/.android/avd/${quotedAvd}.avd/*.lock; nohup ${bin} -avd ${quotedAvd} -no-window -no-audio -no-boot-anim -no-snapshot-load -gpu swiftshader_indirect >/tmp/${avd}.log 2>&1 </dev/null & echo STARTED; else echo ALREADY_RUNNING; fi`
-  } else {
-    cmd = `pkill -f ${pattern} 2>/dev/null || true; for i in 1 2 3; do pgrep -f ${pattern} >/dev/null || break; sleep 1; done; if pgrep -f ${pattern} >/dev/null; then pkill -9 -f ${pattern} 2>/dev/null || true; sleep 1; fi; if pgrep -f ${pattern} >/dev/null; then echo FAILED_TO_STOP; exit 1; fi; rm -f ~/.android/avd/${quotedAvd}.avd/*.lock; echo STOPPED`
-  }
-  const result = await run(SSH, ['-T', '-n', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '--', target, cmd], undefined, 20000)
-  return { ok: result.code === 0, message: (result.stdout + result.stderr).trim() || `Remote AVD action failed (ssh exit code ${result.code}).`, state: await androidState(orca) }
-}
-
-function sshOps(orca: OrcaWorkerApi): RemoteOps {
-  return {
-    async status() {
-      const config = await settings(orca)
-      const target = validateRemoteTarget(config.remoteDeviceTarget)
-      const avd = config.remoteAvdName.trim()
-      const check = target && NAME_RE.test(avd)
-        ? await run(SSH, ['-T', '-n', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=3', '--', target, `pgrep -af ${shellQuote('[q]emu-system.*' + avd)}`], undefined, 3000)
-        : { code: -1, stdout: '', stderr: '' }
-      lastRemoteAvd = check.code === 0 ? check.stdout.match(/-avd\s+(\S+)/)?.[1] ?? avd : null
-      await adoptOrphanTunnel(target)
-      return { configured: target !== null, avd: lastRemoteAvd, tunnelRunning: await isPortOpen(5555), tunnelOwned: isOwnedTunnelRunning() }
-    },
-    async testConnection() { return testSshConnection(await settings(orca)) },
-    async tunnel(action) { const r = await androidTunnel(orca, action); return { ok: r.ok, message: r.message } },
-    async avd(action) { const r = await androidAvd(orca, action); return { ok: r.ok, message: r.message } }
-  }
-}
-
-async function getRemote(orca: OrcaWorkerApi): Promise<RemoteProvider> {
-  return selectRemoteProvider((await settings(orca)).remoteEnabled, sshOps(orca))
 }
 
 async function withDevice(
@@ -1226,7 +1148,7 @@ async function withDevice(
     const message = serial
       ? `Selected Android device "${serial}" is no longer connected. Refresh devices.`
       : 'No connected Android device.'
-    return { ok: false, message, state: await androidState(orca, serial, { includeRemote: false }) }
+    return { ok: false, message, state: await androidState(orca, serial) }
   }
   return action(config, device.serial)
 }
@@ -1234,7 +1156,7 @@ async function withDevice(
 async function buildAndroidArtifact(
   orca: OrcaWorkerApi,
   artifact: AndroidArtifact,
-  input: { versionName?: string; versionCode?: string } = {}
+  input: { versionName?: string; versionCode?: string; outputDir?: string } = {}
 ): Promise<AndroidResult> {
   if (godotJobs.has('android-build')) return { ok: false, message: 'An Android build is already running.', state: await androidState(orca) }
   const config = await settings(orca)
@@ -1243,7 +1165,7 @@ async function buildAndroidArtifact(
   const executable = resolveGodotExecutable(config.godotExecutable)
   if (!executable) return { ok: false, message: godotLaunchError(config.godotExecutable), state: await androidState(orca) }
   const values = await projectValues(orca)
-  if (!values.androidPreset) return { ok: false, message: 'No Android export preset found. Create one in Godot (Project > Export) or set it in Settings > Project Settings.', state: await androidState(orca) }
+  if (!values.androidPreset) return { ok: false, message: 'No Android export preset found. Create one in Godot (Project > Export) or set it in the Project tab.', state: await androidState(orca) }
   let cfg = (() => { try { return readFileSync(join(root, 'export_presets.cfg'), 'utf8') } catch { return '' } })()
   const preset = pickAndroidPreset(parseExportPresets(cfg), values.androidPreset, artifact === 'aab')
   if (preset === null) {
@@ -1262,8 +1184,18 @@ async function buildAndroidArtifact(
       return { ok: false, message: error instanceof Error ? error.message : String(error), state: await androidState(orca) }
     }
   }
-  const destination = androidArtifactPath(root, artifact)
-  mkdirSync(join(root, 'build'), { recursive: true })
+  const outDir = resolveOutputDir(root, input.outputDir ?? (await orca.storage.get(`androidOutDir:${root}`) as string | null) ?? '')
+  if (outDir === null) return { ok: false, message: 'Output folder must be an absolute path, or a folder inside the project (no "..").', state: await androidState(orca) }
+  const info = parsePresetInfo(cfg, preset)
+  const destination = join(outDir, artifactFileName(values.appName || basename(root), info?.versionName ?? '', info?.versionCode ?? '', artifact))
+  try {
+    mkdirSync(outDir, { recursive: true })
+  } catch (error) {
+    return { ok: false, message: `Cannot create output folder: ${error instanceof Error ? error.message : String(error)}`, state: await androidState(orca) }
+  }
+  if (input.outputDir !== undefined) {
+    await orca.storage.set(`androidOutDir:${root}`, input.outputDir.trim())
+  }
   const startedAt = Date.now()
   androidJob = { artifact, running: true, startedAt, finishedAt: 0, ok: false, message: `Android ${artifact.toUpperCase()} export started` }
   godotJobs.set('android-build', 'Android export')
@@ -1287,15 +1219,20 @@ async function buildAndroidArtifact(
       exported = result.code === 0 && (() => {
         try { return statSync(destination).mtimeMs >= startedAt - 2000 } catch { return false }
       })()
-      message = exported
+      message = result.stderr.trim() === CANCELLED_STDERR
+        ? CANCELLED_STDERR
+        : exported
         ? `Android ${artifact.toUpperCase()} exported to ${destination}`
         : result.code !== 0
           ? result.stderr.trim() || `Android ${artifact.toUpperCase()} export failed.`
           : `Godot finished without creating the Android ${artifact.toUpperCase()}.`
       if (exported) {
         // shortcut: package/version come from export_presets.cfg, not the artifact (no aapt2/bundletool here); read the artifact manifest if presets drift
-        const signer = signerKind(await run('jarsigner', ['-verify', '-certs', destination], undefined, 30000).then((r) => `${r.stdout}\n${r.stderr}`, () => ''))
+        const rawSigner = signerKind(await run('jarsigner', ['-verify', '-certs', '-verbose', destination], undefined, 30000).then((r) => `${r.stdout}\n${r.stderr}`, () => ''))
+        // v2-only APKs are signed but jarsigner (v1) reports them unsigned.
+        const signer = artifact === 'apk' && rawSigner === 'unsigned' ? 'unknown' : rawSigner
         details = ` (${describeArtifact(statSync(destination).size, parsePresetInfo(cfg, preset), signer)}).${signingWarning(artifact, signer)}`
+        if (artifact === 'apk') await orca.storage.set(`lastApk:${root}`, destination)
       }
     } catch (error) {
       exported = false
@@ -1313,7 +1250,37 @@ async function buildAndroidArtifact(
 
 let webJob: WebBuildJob | null = null
 
+function isUnityRoot(root: string): boolean {
+  return !!root && existsSync(join(root, 'ProjectSettings', 'ProjectVersion.txt')) && !existsSync(join(root, 'project.godot'))
+}
+
+async function unityWebOutputDir(orca: OrcaWorkerApi, root: string): Promise<string> {
+  const stored = await orca.storage.get(`unityOutDir:web:${root}`)
+  return resolveOutputDir(root, (typeof stored === 'string' && stored.trim() ? stored.trim() : 'Builds/Web')) ?? join(root, 'Builds', 'Web')
+}
+
 async function webState(orca: OrcaWorkerApi): Promise<WebState> {
+  const unityRootPath = await activeRoot(orca)
+  if (isUnityRoot(unityRootPath)) {
+    const outputDir = await unityWebOutputDir(orca, unityRootPath)
+    const files = webBuildFiles(outputDir)
+    return {
+      projectRoot: unityRootPath,
+      outputDir,
+      preset: '',
+      presetFound: null,
+      presetNames: [],
+      script: false,
+      runner: 'unity-web',
+      customCommand: '',
+      job: webJob,
+      templatesMissing: null,
+      built: files.some((file) => file.name === 'index.html'),
+      files,
+      serving: Boolean(webServerUrl()),
+      url: webServerUrl()
+    }
+  }
   const cfg = await projectConfigInfo(orca)
   const root = cfg.projectRoot
   const hasProject = cfg.hasProject
@@ -1344,6 +1311,9 @@ async function webState(orca: OrcaWorkerApi): Promise<WebState> {
 let pendingWebCmd = ''
 
 async function buildWeb(orca: OrcaWorkerApi): Promise<WebResult> {
+  if (isUnityRoot(await activeRoot(orca))) {
+    return { ok: false, message: 'This is a Unity project. Use Build Web on this tab, which builds with the Unity CLI (format web).', state: await webState(orca) }
+  }
   const cfg = await projectConfigInfo(orca)
   const values = cfg.values
   const cmd = values.customWebBuildCmd.trim()
@@ -1371,7 +1341,7 @@ async function buildWeb(orca: OrcaWorkerApi): Promise<WebResult> {
   const preset = values.webPreset
   if (values.customWebBuildCmd.trim() === '') {
     if (!preset) {
-      return { ok: false, message: 'No Web export preset found. Create one in Godot (Project > Export > Add > Web) or set it in Settings > Project Settings.', state: await webState(orca) }
+      return { ok: false, message: 'No Web export preset found. Create one in Godot (Project > Export > Add > Web) or set it in the Project tab.', state: await webState(orca) }
     }
     const names = readExportPresetNames(root)
     if (!names?.includes(preset)) {
@@ -1404,6 +1374,10 @@ async function runWebBuild(orca: OrcaWorkerApi, job: { plan: ExportPlan; script:
   let result: CommandResult = { code: 0, stdout: '', stderr: '' }
   try {
     for (const step of plan.steps) {
+      if (isWorkCancelled()) {
+        result = { code: -1, stdout: '', stderr: CANCELLED_STDERR }
+        break
+      }
       output(orca, 'web-build', 'system', `${step.label}…`)
       result = await godotRunner(step.command, step.args, step.cwd, script ? WEB_SCRIPT_TIMEOUT_MS : WEB_BUILD_TIMEOUT_MS, liveOutput.write, childEnv({ ...process.env, ...step.env }))
       if (result.code !== 0) break
@@ -1425,14 +1399,14 @@ async function runWebBuild(orca: OrcaWorkerApi, job: { plan: ExportPlan; script:
     }
   })
   const timedOut = result.code === -1 && result.stderr.trimEnd().endsWith('Command timed out.')
-  const exported = result.code === 0 && missing.length === 0
+  const cancelled = result.stderr.trim() === CANCELLED_STDERR
+  const exported = result.code === 0 && missing.length === 0 && !cancelled
   const errors = liveOutput.errors
-  const logs = ''
-  const errorLines = errors.length
-    ? errors
-    : [...new Set(logs.split(/\r?\n/).map((line) => line.trim()).filter((line) => line && GODOT_ERROR_RE.test(line)))].slice(0, 5).map((line) => line.slice(0, 300))
+  const errorLines = errors
   let message: string
-  if (exported) {
+  if (cancelled) {
+    message = CANCELLED_STDERR
+  } else if (exported) {
     message = `Web build exported to ${plan.outputDir} (exit 0; ${WEB_FILES.join(', ')} present).`
   } else {
     message = `Web export failed (${timedOut ? 'timed out' : `exit ${result.code}`}).` +
@@ -1442,8 +1416,8 @@ async function runWebBuild(orca: OrcaWorkerApi, job: { plan: ExportPlan; script:
     message = message.slice(0, 2000)
   }
   let hint: WebResult['hint']
-  if (!exported) {
-    hint = explainFailure(`${result.stderr}\n${result.stdout}\n${logs}`.slice(-20000)) ??
+  if (!exported && !cancelled) {
+    hint = explainFailure(`${result.stderr}\n${result.stdout}\n`.slice(-20000)) ??
       (webTemplatesMissing() === true
         ? { ...WEB_TEMPLATES_HINT, raw: message }
         : errorLines.length
@@ -1460,10 +1434,13 @@ async function serveWebBuild(orca: OrcaWorkerApi, action: 'start' | 'stop'): Pro
     return { ok: true, message: stopped ? 'Local web server stopped.' : 'Local web server was not running.', state: await webState(orca) }
   }
   const state = await webState(orca)
-  if (!state.projectRoot) return { ok: false, message: 'Select a Godot project first.', state }
+  if (!state.projectRoot) return { ok: false, message: 'Select a project first.', state }
   if (!state.built) return { ok: false, message: `Build Web first: no index.html in ${state.outputDir} yet.`, state }
   try {
-    const { url } = await serveWeb(state.outputDir)
+    const isolate = isUnityRoot(state.projectRoot)
+      ? (parsePlayerSettings((() => { try { return readFileSync(playerSettingsPath(state.projectRoot), 'utf8') } catch { return null } })())?.webThreads ?? false)
+      : true
+    const { url } = await serveWeb(state.outputDir, 8060, isolate)
     output(orca, 'web-server', 'system', `Serving ${state.outputDir} at ${url}`)
     return { ok: true, message: `Serving ${url}`, state: await webState(orca) }
   } catch (error) {
@@ -1474,32 +1451,41 @@ async function serveWebBuild(orca: OrcaWorkerApi, action: 'start' | 'stop'): Pro
 async function installApk(orca: OrcaWorkerApi, serial?: string): Promise<AndroidResult> {
   const config = await settings(orca)
   const root = await activeRoot(orca)
-  if (!root) return { ok: false, message: 'Select a project first.', state: await androidState(orca, serial, { includeRemote: false }) }
+  if (!root) return { ok: false, message: 'Select a project first.', state: await androidState(orca, serial) }
   return withDevice(orca, serial, async (_cfg, selectedSerial) => {
-    const apk = androidArtifactPath(root, 'apk')
-    if (!existsSync(apk)) return { ok: false, message: 'Build the APK before installing.', state: await androidState(orca, selectedSerial, { includeRemote: false }) }
+    const remembered = await orca.storage.get(`lastApk:${root}`)
+    const apk = typeof remembered === 'string' && existsSync(remembered) ? remembered : androidArtifactPath(root, 'apk')
+    if (!existsSync(apk)) return { ok: false, message: 'Build the APK before installing.', state: await androidState(orca, selectedSerial) }
     const liveOutput = createCommandOutputForwarder(orca, 'android-install')
     output(orca, 'android-install', 'system', `Installing APK on ${selectedSerial}…`)
     const result = await run(config.adbPath, apkInstallArgs(selectedSerial, apk), undefined, 120000, liveOutput.write)
     liveOutput.flush()
     const message = (result.stdout + result.stderr).trim() || (result.code === 0 ? `APK installed on ${selectedSerial}.` : 'APK install failed.')
     output(orca, 'android-install', 'system', message)
-    return { ok: result.code === 0, message, state: await androidState(orca, selectedSerial, { includeRemote: false }) }
+    return { ok: result.code === 0, message, state: await androidState(orca, selectedSerial) }
   })
 }
 
 async function androidPackage(orca: OrcaWorkerApi, action: 'launch' | 'stop' | 'uninstall', serial?: string): Promise<AndroidResult> {
   const config = await settings(orca)
-  const values = await projectValues(orca)
-  if (!/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(values.androidPackage)) {
-    return { ok: false, message: 'No Android package found. Add package/unique_name to your Android export preset or set it in Settings > Project Settings.', state: await androidState(orca, serial, { includeRemote: false }) }
+  const root = await activeRoot(orca)
+  let pkg = ''
+  if (isUnityRoot(root)) {
+    const stored = await orca.storage.get(`lastAppId:${root}`)
+    const player = parsePlayerSettings((() => { try { return readFileSync(playerSettingsPath(root), 'utf8') } catch { return null } })())
+    pkg = (typeof stored === 'string' && stored.trim() ? stored.trim() : player?.androidPackage ?? '')
+  } else {
+    pkg = (await projectValues(orca)).androidPackage
+  }
+  if (!/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(pkg)) {
+    return { ok: false, message: isUnityRoot(root) ? 'No Unity Android package found yet. Build the Unity app first (its application id is remembered), or check Player Settings.' : 'No Android package found. Add package/unique_name to your Android export preset or set it in the Project tab.', state: await androidState(orca, serial) }
   }
   return withDevice(orca, serial, async (_cfg, selectedSerial) => {
     const args = action === 'launch'
-      ? ['-s', selectedSerial, 'shell', 'monkey', '-p', values.androidPackage, '1']
+      ? ['-s', selectedSerial, 'shell', 'monkey', '-p', pkg, '1']
       : action === 'stop'
-        ? ['-s', selectedSerial, 'shell', 'am', 'force-stop', values.androidPackage]
-        : ['-s', selectedSerial, 'uninstall', values.androidPackage]
+        ? ['-s', selectedSerial, 'shell', 'am', 'force-stop', pkg]
+        : ['-s', selectedSerial, 'uninstall', pkg]
     const result = await run(config.adbPath, args, undefined, 20000)
     const combined = (result.stdout + result.stderr).trim()
     let ok = false
@@ -1514,7 +1500,7 @@ async function androidPackage(orca: OrcaWorkerApi, action: 'launch' | 'stop' | '
       ok = result.code === 0 && !/Failure\s*\[/i.test(combined)
       fallback = ok ? 'Package uninstalled.' : 'Package uninstall failed.'
     }
-    return { ok, message: combined || fallback, state: await androidState(orca, selectedSerial, { includeRemote: false }) }
+    return { ok, message: combined || fallback, state: await androidState(orca, selectedSerial) }
   })
 }
 
@@ -1523,16 +1509,16 @@ async function startAndroidProcess(orca: OrcaWorkerApi, label: string, serial?: 
     try {
       const id = `android-scrcpy-${selectedSerial}`
       await startOwned(orca, id, label, config.scrcpyPath || 'scrcpy', ['-s', selectedSerial], undefined, false, true)
-      return { ok: true, message: `${label} started.`, state: await androidState(orca, selectedSerial, { includeRemote: false }) }
+      return { ok: true, message: `${label} started.`, state: await androidState(orca, selectedSerial) }
     } catch (error) {
-      return { ok: false, message: error instanceof Error ? error.message : String(error), state: await androidState(orca, selectedSerial, { includeRemote: false }) }
+      return { ok: false, message: error instanceof Error ? error.message : String(error), state: await androidState(orca, selectedSerial) }
     }
   })
 }
 
 async function screencap(orca: OrcaWorkerApi, serial?: string): Promise<AndroidResult> {
   return withDevice(orca, serial, async (config, selectedSerial) => {
-    const state = await androidState(orca, selectedSerial, { includeRemote: false })
+    const state = await androidState(orca, selectedSerial)
     const child = spawn(config.adbPath, ['-s', selectedSerial, 'exec-out', 'screencap', '-p'], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
     const capture = await collectScreenshot(child)
     if (capture.tooLarge) return { ok: false, message: `Screenshot exceeds the ${MAX_SCREENSHOT_BYTES}-byte limit.`, state }
@@ -1552,49 +1538,57 @@ async function keepAwake(orca: OrcaWorkerApi, enabled: boolean, serial?: string)
     const key = `${KEEP_AWAKE_KEY}:${selectedSerial}`
     const stored = await orca.storage.get(key)
     if (enabled) {
-      if (typeof stored === 'string') return { ok: true, message: 'Keep-Awake is already enabled.', state: await androidState(orca, selectedSerial, { includeRemote: false }) }
+      if (typeof stored === 'string') return { ok: true, message: 'Keep-Awake is already enabled.', state: await androidState(orca, selectedSerial) }
       const current = await run(config.adbPath, ['-s', selectedSerial, 'shell', 'settings', 'get', 'system', 'screen_off_timeout'])
       const currentValue = current.stdout.trim()
       if (current.code !== 0 || !/^\d+$/.test(currentValue)) {
-        return { ok: false, message: current.stderr.trim() || 'Could not read the original screen timeout.', state: await androidState(orca, selectedSerial, { includeRemote: false }) }
+        return { ok: false, message: current.stderr.trim() || 'Could not read the original screen timeout.', state: await androidState(orca, selectedSerial) }
       }
       const changed = await run(config.adbPath, ['-s', selectedSerial, 'shell', 'settings', 'put', 'system', 'screen_off_timeout', '2147483647'])
       if (changed.code === 0) await orca.storage.set(key, currentValue)
-      return { ok: changed.code === 0, message: changed.code === 0 ? 'Keep-Awake enabled; original timeout saved for restore.' : changed.stderr.trim() || 'Could not enable Keep-Awake.', state: await androidState(orca, selectedSerial, { includeRemote: false }) }
+      return { ok: changed.code === 0, message: changed.code === 0 ? 'Keep-Awake enabled; original timeout saved for restore.' : changed.stderr.trim() || 'Could not enable Keep-Awake.', state: await androidState(orca, selectedSerial) }
     }
-    if (typeof stored !== 'string') return { ok: false, message: 'No original screen timeout is saved for this device.', state: await androidState(orca, selectedSerial, { includeRemote: false }) }
-    if (!/^\d+$/.test(stored)) return { ok: false, message: 'Saved screen timeout is invalid; clear and re-enable Keep-Awake.', state: await androidState(orca, selectedSerial, { includeRemote: false }) }
+    if (typeof stored !== 'string') return { ok: false, message: 'No original screen timeout is saved for this device.', state: await androidState(orca, selectedSerial) }
+    if (!/^\d+$/.test(stored)) return { ok: false, message: 'Saved screen timeout is invalid; clear and re-enable Keep-Awake.', state: await androidState(orca, selectedSerial) }
     const changed = await run(config.adbPath, ['-s', selectedSerial, 'shell', 'settings', 'put', 'system', 'screen_off_timeout', stored])
     if (changed.code === 0) await orca.storage.delete(key)
-    return { ok: changed.code === 0, message: changed.code === 0 ? `Original screen timeout restored (${stored} ms).` : changed.stderr.trim() || 'Could not restore the screen timeout.', state: await androidState(orca, selectedSerial, { includeRemote: false }) }
+    return { ok: changed.code === 0, message: changed.code === 0 ? `Original screen timeout restored (${stored} ms).` : changed.stderr.trim() || 'Could not restore the screen timeout.', state: await androidState(orca, selectedSerial) }
   })
 }
 
 async function logcat(orca: OrcaWorkerApi, enabled: boolean, serial?: string): Promise<AndroidResult> {
+  const root = await activeRoot(orca).catch(() => '')
+  const cfg = logcatForEngine(isUnityRoot(root) ? 'unity' : 'godot')
   if (!enabled) {
-    const processId = serial ? `android-godot-gles3-logcat-${serial}` : undefined
+    const processId = serial ? `${cfg.idPrefix}${serial}` : undefined
     const item = processId
       ? (owned.has(processId) ? [processId, owned.get(processId)!] as const : undefined)
-      : [...owned.entries()].find(([id]) => id.startsWith('android-godot-gles3-logcat'))
+      : [...owned.entries()].find(([id]) => id.startsWith(cfg.idPrefix) || id.startsWith('android-godot-gles3-logcat') || id.startsWith('android-unity-logcat'))
     return item
-      ? stopOwned(orca, item[0]).then(async (result) => ({ ...result, state: await androidState(orca, serial, { includeRemote: false }) }))
-      : { ok: true, message: 'Logcat is not running.', state: await androidState(orca, serial, { includeRemote: false }) }
+      ? stopOwned(orca, item[0]).then(async (result) => ({ ...result, state: await androidState(orca, serial) }))
+      : { ok: true, message: 'Logcat is not running.', state: await androidState(orca, serial) }
   }
   return withDevice(orca, serial, async (config, selectedSerial) => {
     try {
-      await startOwned(orca, `android-godot-gles3-logcat-${selectedSerial}`, 'Godot / GLES3 logcat', config.adbPath, ['-s', selectedSerial, 'logcat', '-v', 'time', '-s', 'Godot:V', 'GLES3:V'])
-      return { ok: true, message: 'Godot / GLES3 logcat started.', state: await androidState(orca, selectedSerial, { includeRemote: false }) }
+      await startOwned(orca, `${cfg.idPrefix}${selectedSerial}`, cfg.label, config.adbPath, ['-s', selectedSerial, 'logcat', '-v', 'time', '-s', ...cfg.tags])
+      return { ok: true, message: `${cfg.label} started.`, state: await androidState(orca, selectedSerial) }
     } catch (error) {
-      return { ok: false, message: error instanceof Error ? error.message : String(error), state: await androidState(orca, selectedSerial, { includeRemote: false }) }
+      return { ok: false, message: error instanceof Error ? error.message : String(error), state: await androidState(orca, selectedSerial) }
     }
   })
 }
-
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
-  await migrateRemoteEnabled(orca).catch(() => undefined)
   // Orca validates panel answers as strict JSON; undefined fields would make it reject the whole answer.
   const handle = ((name: string, fn: (input: never, context: never) => unknown) =>
-    orca.panels.handle(name, async (input, context) => jsonSafe(await fn(input as never, context as never)))) as OrcaWorkerApi['panels']['handle']
+    orca.panels.handle(name, async (input, context) => jsonSafe(await runWithWorkScope(name, () => fn(input as never, context as never))))) as OrcaWorkerApi['panels']['handle']
+  handle('work.cancellable', async () => ({ names: [...CANCELLABLE_WORK] }))
+  handle('work.cancel', async (input: { name?: string }) => {
+    const name = input?.name ?? ''
+    const cancelled = cancelWork(name)
+    return cancelled
+      ? { ok: true, message: `Cancelled ${name}.`, name, cancelled }
+      : { ok: false, message: CANCELLABLE_WORK.includes(name as (typeof CANCELLABLE_WORK)[number]) ? `No running ${name} work to cancel.` : `${name || 'That work'} cannot be cancelled.`, name, cancelled }
+  })
   // A server mirror has no .git: ask the server for its branch.
   handle('game.projects', async () => {
     const resolution = await resolveProjects(orca)
@@ -1607,21 +1601,54 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const { activePath } = await resolveProjects(orca)
     return activePath ? gitRepo.switchTo(activePath, branch) : { ok: false, message: 'No project folder selected.' }
   })
-  handle('game.selectProject', async ({ path }) => {
+  handle('game.selectProject', async ({ path, engine }) => {
     if (!path.trim()) {
       await orca.storage.delete(SELECTED_PROJECT)
       return { ok: true, message: 'Project folder cleared.' }
     }
     const selected = resolve(path)
     if (!existsSync(selected)) return { ok: false, message: 'Project folder does not exist.' }
-    await rememberProject(orca.storage, selected)
+    const detected = detectEngines(selected)
+    if (detected.length === 0) {
+      const suggestions = suggestRoots(selected)
+      return { ok: false, message: suggestions.length ? 'No project in this folder; suggested subfolders.' : 'No project.godot or Unity project in this folder.', suggestions }
+    }
+    if (engine !== undefined && engine !== 'godot' && engine !== 'unity') return { ok: false, message: 'Engine must be godot or unity.' }
+    let chosen = engine
+    if (!chosen) {
+      const stored = parseProjectEngines(await orca.storage.get(PROJECT_ENGINES_KEY))
+      const storedFor = stored[selected] ?? Object.entries(stored).find(([k]) => resolve(k) === selected)?.[1]
+      if (storedFor && detected.includes(storedFor)) chosen = storedFor
+    }
+    if (!chosen && detected.length > 1) {
+      return { ok: false, message: 'This folder contains both a Godot and a Unity project; choose an engine.', needsEngine: detected }
+    }
+    if (chosen && !detected.includes(chosen)) return { ok: false, message: `This folder has no ${chosen} project.` }
+    await rememberProject(orca.storage, selected, chosen ?? detected[0])
     return { ok: true, message: selected }
+  })
+  handle('project.rename', async ({ path, name }) => {
+    if (!path.trim()) return { ok: false, message: 'Project path is required.' }
+    await createProjectRegistry(orca.storage).rename(path, name)
+    return { ok: true, message: name.trim().slice(0, 60) }
+  })
+  handle('project.forget', async ({ path }) => {
+    if (!path.trim()) return { ok: false, message: 'Project path is required.' }
+    await createProjectRegistry(orca.storage).forget(path)
+    return { ok: true, message: 'Project forgotten.' }
   })
   // The dialog stays open while the user browses, hence the long timeout.
   handle('game.pickFolder', async () => pickFolder((cmd, args) => run(cmd, args, undefined, 115000)))
+  handle('game.pickFile', async (input?: { kind?: string }) => {
+    const kind = input?.kind === 'godot' || input?.kind === 'adb' || input?.kind === 'scrcpy' ? input.kind : 'unitypackage'
+    return pickFile((cmd, args) => run(cmd, args, undefined, 115000), kind)
+  })
   handle('game.inspect', async () => inspect(orca))
   handle('game.run', async ({ mode }) => runGodot(orca, mode))
-  handle('game.restartGles3', async () => restartGles3(orca))
+  handle('godot.autoImport', async (input?: { enabled?: boolean }) => ({ enabled: await getAutoImport(orca).setEnabled(input?.enabled) }))
+  getAutoImport(orca).start()
+  handle('game.restartGodot', async () => restartGodot(orca))
+  handle('game.restartGles3', async () => restartGodot(orca))
   handle('game.freshRun', async ({ confirmed, files }) => freshRun(orca, confirmed, files))
   handle('game.test', async ({ suite }) => runTests(orca, suite))
   handle('save.inspect', async () => getSaveOps(orca).inspect())
@@ -1661,14 +1688,65 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   handle('android.inspect', async (data?: { serial?: string }) =>
     androidState(orca, data?.serial)
   )
-  handle('android.testSsh', async () => (await getRemote(orca)).testConnection())
   handle('tools.detect', async ({ rescan }) => toolsInfo(orca, rescan === true))
+  const godotVersions = () => createGodotVersions({
+    storage: {
+      get: (key) => orca.storage.get(key),
+      set: async (key, value) => { await orca.storage.set(key, value as Parameters<typeof orca.storage.set>[1]) }
+    },
+    detected: async () => {
+      const selected = await perProjectGodot(orca)
+      // Versions are usually kept side by side, so look next to the ones already in use.
+      const inUse = [selected, (await settings(orca, true)).godotExecutable].filter(Boolean)
+      const addedNow = normalizeAddedGodots(await orca.storage.get(ADDED_GODOTS_KEY).catch(() => null))
+      return listGodots(createDetectorDeps(run), [...inUse.map((path) => dirname(path)), ...addedNow.map((path) => dirname(path))])
+    },
+    defaultPath: async () => (await rawSettings(orca)).godotExecutable,
+    setDefault: async (path) => { await orca.settings.set('godotExecutable', path); toolDetection = null },
+    exists: existsSync,
+    isDirectory: (path) => { try { return statSync(path).isDirectory() } catch { return false } },
+    scanFolder: async (folder) => {
+      const prefix = folder.replace(/[\\/]+$/, '').toLowerCase()
+      const found = await listGodots(createDetectorDeps(run), [folder])
+      return found.map((g) => g.path).filter((path) => {
+        const lower = path.toLowerCase()
+        return lower.startsWith(`${prefix}\\`) || lower.startsWith(`${prefix}/`)
+      })
+    }
+  })
+  handle('tools.godots', async () => {
+    const selected = await perProjectGodot(orca)
+    return { items: await godotVersions().list(), selected }
+  })
+  handle('godots.add', async (input: { path?: string }) => godotVersions().add(input?.path ?? ''))
+  handle('godots.remove', async (input: { path?: string }) => godotVersions().remove(input?.path ?? ''))
+  handle('godots.setDefault', async (input: { path?: string }) => godotVersions().setDefault(input?.path ?? ''))
+  handle('project.setGodot', async ({ path }) => {
+    const root = await activeRoot(orca)
+    if (!root) return { ok: false, message: 'No project folder selected.', selected: '' }
+    const key = `godotExecutable:${root}`
+    const trimmed = path.trim()
+    if (trimmed === '') {
+      await orca.storage.delete(key)
+      return { ok: true, message: 'Project Godot reset to the global path.', selected: (await settings(orca)).godotExecutable }
+    }
+    if (!existsSync(trimmed) || !statSync(trimmed).isFile()) {
+      return { ok: false, message: `Godot executable does not exist: ${trimmed}`, selected: (await settings(orca)).godotExecutable }
+    }
+    await orca.storage.set(key, trimmed)
+    return { ok: true, message: trimmed, selected: trimmed }
+  })
   const prereqs = createPrereqs({
     env: childEnv(),
+    godotDataDir: defaultGodotDataDir(childEnv()),
     detect: async () => {
       const t = await toolsInfo(orca, true)
-      const out: Partial<Record<'godot' | 'adb' | 'scrcpy', { path: string }>> = {}
+      const out: Partial<Record<'godot' | 'adb' | 'scrcpy' | 'jdk' | 'androidSdk' | 'unityCli', { path: string }>> = {}
       for (const n of ['godot', 'adb', 'scrcpy'] as const) if (t[n].exists) out[n] = { path: t[n].path }
+      // Same lookup as the Unity CLI itself (PATH, UNITY_CLI_PATH, %LOCALAPPDATA%\Unity\bin):
+      // Orca may run without it on PATH.
+      const cliPath = createUnityCli({ run: nodeUnityCliRun, env: nodePathEnv(), exists: existsSync }).locate()
+      if (cliPath) out.unityCli = { path: cliPath }
       return out
     }
   })
@@ -1678,6 +1756,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   handle('skill.status', async () => skillInstaller.status())
   handle('skill.install', async (input?: { id?: string }) => skillInstaller.install(input?.id))
   handle('skill.installServer', async (input: { target?: string }) => installServerSkill({ target: input?.target ?? '', exec: defaultExec, env: childEnv() }))
+  handle('skill.serverStatus', async (input: { target?: string }) => serverSkillStatus({ target: input?.target ?? '', exec: defaultExec, env: childEnv() }))
   handle('prereq.install', async (input: { id: string }) => {
     const r = await prereqs.install(input?.id ?? '')
     toolDetection = null
@@ -1687,18 +1766,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   handle('project.saveOverride', async ({ values }) => {
     const root = await activeRoot(orca)
     if (!root) return { ok: false, message: 'Select a project folder first.' }
-    const saved = saveProjectOverride(root, values)
+    const saved = (await isOneWayMirrorRoot(root))
+      ? await saveProjectOverrideToStorage(root, values, overrideStorage(orca))
+      : saveProjectOverride(root, values)
     return { ...saved, config: await projectConfigInfo(orca) }
   })
-  handle('android.tunnel', async ({ action }) => { const r = await (await getRemote(orca)).tunnel(action); return { ...r, state: await androidState(orca) } })
-  handle('android.avd', async ({ action }) => { const r = await (await getRemote(orca)).avd(action); return { ...r, state: await androidState(orca) } })
-  handle('android.build', async (input?: { versionName?: string; versionCode?: string }) => buildAndroidArtifact(orca, 'apk', input))
-  handle('android.buildAab', async (input?: { versionName?: string; versionCode?: string }) => buildAndroidArtifact(orca, 'aab', input))
+  handle('android.build', async (input?: { versionName?: string; versionCode?: string; outputDir?: string }) => buildAndroidArtifact(orca, 'apk', input))
+  handle('android.buildAab', async (input?: { versionName?: string; versionCode?: string; outputDir?: string }) => buildAndroidArtifact(orca, 'aab', input))
   handle('android.job', async () => {
     let version: AndroidVersion | null = null
+    let outputDir = ''
     try {
       const root = await activeRoot(orca)
       if (root) {
+        const stored = await orca.storage.get(`androidOutDir:${root}`)
+        outputDir = typeof stored === 'string' ? stored : ''
         const values = await projectValues(orca)
         const cfg = readFileSync(join(root, 'export_presets.cfg'), 'utf8')
         const parsed = parseExportPresets(cfg)
@@ -1707,48 +1789,38 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         if (found) version = { name: found.versionName, code: found.versionCode }
       }
     } catch {}
-    return { job: androidJob, version }
+    return { job: androidJob, version, outputDir }
   })
   handle('android.install', async ({ serial }) => installApk(orca, serial))
   handle('android.package', async ({ action, serial }) => androidPackage(orca, action, serial))
   handle('android.scrcpy', async ({ serial }) => startAndroidProcess(orca, 'scrcpy', serial))
-  handle('android.frame', async ({ serial }: { serial?: string }) => {
-    if (!isSerial(serial)) return { ok: false, message: 'No device selected.' }
-    const config = await settings(orca)
-    const child = spawn(config.adbPath, ['-s', serial, 'exec-out', 'screencap', '-p'], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
-    const c = await collectScreenshot(child, MAX_SCREENSHOT_BYTES, 10000)
-    if (c.tooLarge || c.timedOut || c.code !== 0 || !c.image) return { ok: false, message: c.stderr || 'Frame failed.' }
-    // Replies are capped at 1 MiB, so shrink the frame until its base64 fits.
-    const src = Buffer.from(c.image, 'base64')
-    for (const w of [540, 400, 300, 220]) {
-      const d = downscalePng(src, w)
-      if (d && (d.png.length * 4) / 3 < 900_000) return { ok: true, message: '', image: d.png.toString('base64'), width: d.srcWidth, height: d.srcHeight }
+  const wireless = createDeviceWireless({
+    async adb(args) {
+      const config = await settings(orca)
+      return run(config.adbPath, args, undefined, 8000)
+    },
+    delay(ms) {
+      return new Promise<void>((resolveDelay) => setTimeout(resolveDelay, ms))
     }
-    return { ok: false, message: 'Frame is too large to show.' }
   })
-  let streamAdb = 'adb'
-  const screenStream = createScreenStream({
-    spawn: (args) => spawn(streamAdb, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }),
-    post: (batch) => orca.panels.post('screen.chunks', batch)
+  const savedPhones = createSavedPhones({
+    get: (key) => orca.storage.get(key),
+    set: (key, value) => orca.storage.set(key, value as Parameters<typeof orca.storage.set>[1]),
+    adb: async (args) => {
+      const config = await settings(orca)
+      return run(config.adbPath, args, undefined, 8000)
+    },
+    connect: (address) => wireless.connect(address),
+    pair: (address, code) => wireless.pair(address, code),
+    delay: (ms) => new Promise<void>((resolveDelay) => setTimeout(resolveDelay, ms)),
   })
-  handle('android.streamStart', async (input: { serial?: string }) => {
-    streamAdb = (await settings(orca)).adbPath
-    const serial = input?.serial ?? ''
-    if (screenStream.running() === serial) return screenStream.start(serial)
-    // Smaller frames keep each key frame under the 256 KiB event limit; screenrecord needs multiples of 16.
-    return screenStream.start(serial, await streamSize(streamAdb, serial))
-  })
-  handle('android.streamStop', async () => { screenStream.stop(); return { ok: true, message: 'Stopped' } })
-  handle('android.touch', async (input: { serial?: string; kind: string; x: number; y: number; x2?: number; y2?: number; ms?: number }) => {
-    const args = touchArgs(input)
-    if (!isSerial(input.serial) || !args) return { ok: false, message: 'Invalid touch.' }
-    const r = await run((await settings(orca)).adbPath, ['-s', input.serial, ...args])
-    return { ok: r.code === 0, message: r.stderr || r.stdout }
-  })
-  handle('android.key', async ({ key, serial }) => withDevice(orca, serial, async (config, s) => {
-    const r = await pressDeviceKey((a) => run(config.adbPath, ['-s', s, ...a]), key)
-    return { ok: r.ok, message: r.message, state: await androidState(orca, s, { includeRemote: false }) }
-  }))
+  handle('android.connect', async (input: { address: string }) => savedPhones.saveOnSuccess(await wireless.connect(input?.address ?? '')))
+  handle('android.pair', async (input: { address: string; code: string }) => savedPhones.pairAndConnect(input?.address ?? '', input?.code ?? ''))
+  handle('android.goWireless', async (input: { serial: string }) => savedPhones.saveOnSuccess(await wireless.goWireless(input?.serial ?? '')))
+  handle('phones.list', async () => savedPhones.list())
+  handle('phones.pair', async (input: { id: string; code: string }) => savedPhones.pair(input?.id ?? '', input?.code ?? ''))
+  handle('phones.connect', async (input: { address?: string; id?: string }) => input?.id ? savedPhones.connectById(input.id) : savedPhones.connect(input?.address ?? ''))
+  handle('phones.forget', async (input: { address: string }) => savedPhones.forget(input?.address ?? ''))
   handle('android.screencap', async ({ serial }) => screencap(orca, serial))
   handle('android.keepAwake', async ({ enabled, serial }) => keepAwake(orca, enabled, serial))
   handle('android.logcat', async ({ enabled, serial }) => logcat(orca, enabled, serial))
@@ -1771,15 +1843,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   handle('android.uploadCancel', async (input: { id: string }) => upload.cancel(input))
   handle('server.connect', async (input: { host: string; port?: string; key?: string; jump?: string }) => serverSsh.connect(input))
   handle('server.browse', async (input: { target: string; os: 'posix' | 'windows'; path?: string }) => serverSsh.browse(input))
-  handle('hosts.list', async () => getDeviceHosts(orca).list())
+  const projectServers = async () => (await mirrors.list().catch(() => ({ mirrors: [] }))).mirrors.map((m) => m.target).filter(Boolean)
+  handle('hosts.list', async () => getDeviceHosts(orca).list(await projectServers()))
   handle('hosts.add', async (input?: { target?: string }) => getDeviceHosts(orca).add(input?.target ?? ''))
-  handle('hosts.remove', async (input?: { target?: string }) => getDeviceHosts(orca).remove(input?.target ?? ''))
-  handle('hosts.scan', async (input?: { target?: string }) => getDeviceHosts(orca).scan(input?.target ?? ''))
-  handle('hosts.connect', async (input?: { target?: string; serial?: string }) => getDeviceHosts(orca).connect(input?.target ?? '', input?.serial ?? ''))
+  handle('hosts.remove', async (input?: { target?: string }) => (await projectServers()).includes(input?.target ?? '')
+    ? { ok: false, message: 'A synced project still uses this server. Remove that project first.' }
+    : getDeviceHosts(orca).remove(input?.target ?? ''))
+  handle('hosts.scan', async (input?: { target?: string }) => getDeviceHosts(orca).scan(input?.target ?? '', await projectServers()))
+  handle('hosts.connect', async (input?: { target?: string; serial?: string }) => getDeviceHosts(orca).connect(input?.target ?? '', input?.serial ?? '', await projectServers()))
   handle('hosts.disconnect', async (input?: { target?: string; serial?: string }) => getDeviceHosts(orca).disconnect(input?.target ?? '', input?.serial ?? ''))
   handle('hosts.restore', async () => ({ restored: await getDeviceHosts(orca).restore() }))
   const mirrors = createMirrors({ env: childEnv() })
-  const serverSsh = createServerSsh({ env: childEnv() })
+  // run() registers children in the work scope, so work.cancel can kill server.connect ssh children.
+  const serverSsh = createServerSsh({ env: childEnv(), exec: (file, args, env, timeoutMs) => run(file, args, undefined, timeoutMs, undefined, env) })
   const gitRepo = createGitRepo({ list: () => mirrors.list(), exec: defaultExec, env: childEnv() })
   handle('mirror.draft', async (input?: { draft?: { [key: string]: string | boolean } }) => {
     if (input?.draft) await orca.storage.set('mirrorDraft', input.draft)
@@ -1788,38 +1864,168 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   handle('mirror.list', async () => mirrors.list())
   handle('mirror.add', async (input: Parameters<typeof mirrors.add>[0]) => mirrors.add(input))
   handle('mirror.exclude', async (input: { name: string; exclude: string }) => mirrors.exclude(input))
+  handle('mirror.sync', async (input: { name: string }) => mirrors.sync(input.name))
+  handle('mirror.retarget', async (input: { name: string; remotePath: string }) => mirrors.retarget(input))
   handle('mirror.pause', async (input: { name: string }) => mirrors.pause(input.name))
   handle('mirror.resume', async (input: { name: string }) => mirrors.resume(input.name))
   handle('mirror.remove', async (input: { name: string }) => mirrors.remove(input.name))
+  const projectTrash = createProjectTrash({
+    godotBlocker,
+    unityLockHeld: nodeUnityLockHeld,
+    mirrors,
+    registry: createProjectRegistry(orca.storage),
+    env: childEnv(),
+    exec: (file, args, env, timeoutMs) => run(file, args, undefined, timeoutMs, undefined, env),
+  })
+  handle('project.trash', async (input: { path: string; confirm: string }) => projectTrash.trash(input))
   handle('web.inspect', async () => webState(orca))
   handle('web.build', async () => buildWeb(orca))
   handle('web.serve', async ({ action }) => serveWebBuild(orca, action === 'stop' ? 'stop' : 'start'))
-  orca.commands.register('remoteOps.startEmulator', async () => (await (await getRemote(orca)).avd('start')).message)
-  orca.commands.register('remoteOps.stopEmulator', async () => (await (await getRemote(orca)).avd('stop')).message)
-  orca.commands.register('remoteOps.restartTunnel', async () => (await (await getRemote(orca)).tunnel('restart')).message)
+  const unityCli = createUnityCli({ run: nodeUnityCliRun, env: nodePathEnv(), exists: existsSync })
+  const unityProjects = createUnityProjects(unityCli, { lockHeld: nodeUnityLockHeld, readText: (p) => { try { return readFileSync(p, 'utf8') } catch { return null } } })
+  const isOneWayMirror = async (root: string) => {
+    try { const { mirrors: list } = await mirrors.list(); return list.some((m) => { const r = relative(m.localPath, root); return !r.startsWith('..') && !isAbsolute(r) && m.oneWay }) } catch { return false }
+  }
+  oneWayMirrorChecker = isOneWayMirror
+  const unityEditor = createUnityEditor(unityCli, {
+    lockHeld: nodeUnityLockHeld,
+    isOneWayMirror,
+    readText: (p) => { try { return readFileSync(p, 'utf8') } catch { return null } },
+    exists: existsSync,
+    storage: orca.storage,
+    pidAlive: nodePidAlive,
+    isUnityPid: nodeIsUnityPid,
+    killTree: nodeKillProcessTree,
+  })
+  const unityBuild = createUnityBuild({
+    locateCli: () => unityCli.locate(),
+    runBuild: (exe, args, opts) => nodeUnityBuildRun(exe, args, { ...opts, env: { ...childEnv(), ...opts.env } }),
+    storage: orca.storage,
+    lockHeld: nodeUnityLockHeld,
+    isOneWayMirror,
+    gitStatus: async (root) => {
+      try { const r = await defaultExec('git', ['-C', root, 'status', '--porcelain'], childEnv(), 30000); return r.code === 0 ? r.stdout.split(/\r?\n/).map((l) => l.slice(3).trim()).filter(Boolean) : [] } catch { return [] }
+    },
+    onOutput: (stream, text) => output(orca, 'unity-build', stream, text),
+  })
+  activeUnityBuild = unityBuild
+  const unityPlayStorage = {
+    get: (key: string) => orca.storage.get(key),
+    set: (key: string, value: unknown) => orca.storage.set(key, value as Parameters<typeof orca.storage.set>[1])
+  }
+  const unityPlay = createUnityPlay({
+    cli: unityCli,
+    storage: unityPlayStorage,
+    launch: async (exe) => {
+      const { width, height } = unityPlayWindowSize(pendingUnityPlayRoot, pendingUnityPlayOrientation)
+      const args = ['-screen-fullscreen', '0', '-screen-width', String(width), '-screen-height', String(height), '-logFile', '-']
+      const process = await startOwned(orca, 'unity-play', 'Unity Play', exe, args, pendingUnityPlayRoot || undefined, false, true)
+      const child = owned.get(process.id)?.child
+      const exited = new Promise<unknown>((resolveExit) => { if (child) { child.once('close', resolveExit); child.once('error', resolveExit) } else resolveExit(undefined) })
+      return {
+        pid: child?.pid,
+        // Waits for the exit: the next Play needs the exe unlocked and the process slot free.
+        kill: async () => {
+          if (child && owned.get(process.id)?.child === child) killWithFallback(child)
+          await Promise.race([exited, new Promise((done) => setTimeout(done, 5000))])
+        },
+        exited
+      }
+    }
+  })
+  activeUnityPlay = unityPlay
+  const unityAutoPrepare = createUnityAutoPrepare({
+    storage: unityPlayStorage,
+    prepare: async (root) => { pendingUnityPlayRoot = root; await unityPlay.prepare(root) },
+    isBusy: () => {
+      const j = unityPlay.job()
+      if (j?.running) return true // a closed game keeps phase 'run'
+      return owned.has('godot-gles3') || owned.has('godot-vulkan') || owned.has('godot-editor')
+    }
+  })
+  activeUnityAutoPrepare = unityAutoPrepare
+  unityAutoPrepare.start()
+  handle('unity.build', async (input: { root?: string; format: 'apk' | 'aab' | 'web'; development?: boolean; versionName?: string; versionCode?: string; outputDir?: string; keystorePass?: string; keyaliasPass?: string; acceptHelper?: boolean }) => unityBuild.start(input?.root?.trim() || (await activeRoot(orca)), input))
+  handle('unity.buildJob', async () => ({ job: unityBuild.job() }))
+  handle('unity.buildCancel', async () => unityBuild.cancel())
+  handle('unity.player', async (input?: { root?: string }) => ({ player: unityBuild.player(input?.root?.trim() || (await activeRoot(orca))) }))
+  const unityPlayJobWithOrientation = async () => {
+    const j = unityPlay.job()
+    if (!j) return j
+    const active = (await activeRoot(orca)) || ''
+    const jRoot = j.root?.trim() || ''
+    // A job orientation only describes the active project when the job is for it;
+    // otherwise report the active project's own setting.
+    if ((j.orientation === 'portrait' || j.orientation === 'landscape') && active && jRoot && resolve(jRoot) === resolve(active)) return j
+    const root = active || jRoot || pendingUnityPlayRoot
+    return { ...j, orientation: root ? unityPlayOrientation(root) : 'landscape' as PlayOrientation }
+  }
+  // Play requests return at once; the sync/build/launch flow runs detached and is polled via unity.play.job.
+  handle('unity.play.start', async (input?: { root?: string; orientation?: PlayOrientation | null }) => {
+    const root = input?.root?.trim() || (await activeRoot(orca))
+    const orientation: PlayOrientation | null = input?.orientation === 'portrait' || input?.orientation === 'landscape' ? input.orientation : null
+    if (root) { pendingUnityPlayRoot = root; pendingUnityPlayOrientation = orientation; unityAutoPrepare.notePlay(root) }
+    void unityPlay.play(root, orientation).then(() => { if (root) unityAutoPrepare.markActive(root) }).catch((error) => orca.log(`unity.play.start failed: ${error instanceof Error ? error.message : String(error)}`))
+    return { job: await unityPlayJobWithOrientation() }
+  })
+  handle('unity.play.prepare', async (input?: { root?: string }) => {
+    const root = input?.root?.trim() || (await activeRoot(orca))
+    if (root) { pendingUnityPlayRoot = root; unityAutoPrepare.markActive(root) }
+    void unityPlay.prepare(root).then(() => { if (root) unityAutoPrepare.markActive(root) }).catch((error) => orca.log(`unity.play.prepare failed: ${error instanceof Error ? error.message : String(error)}`))
+    return { job: unityPlay.job() }
+  })
+  handle('unity.play.stop', async () => ({ ...(await unityPlay.stop()), job: await unityPlayJobWithOrientation() }))
+  handle('unity.play.job', async () => ({ job: await unityPlayJobWithOrientation() }))
+  handle('unity.play.auto', async (input?: { enabled?: boolean }) => ({ enabled: await unityAutoPrepare.setEnabled(input?.enabled) }))
+  handle('unity.helper.status', async (input?: { root?: string }) => unityBuild.helper(input?.root?.trim() || (await activeRoot(orca))))
+  handle('unity.helper.remove', async (input?: { root?: string }) => unityBuild.removeHelper(input?.root?.trim() || (await activeRoot(orca))))
+  handle('unity.editor.status', async (input?: { root?: string }) => unityEditor.status(input?.root?.trim() || (await activeRoot(orca))))
+  handle('unity.editor.start', async (input: { root?: string; consentPipeline?: boolean }) => unityEditor.start(input?.root?.trim() || (await activeRoot(orca)), input))
+  handle('unity.editor.open', async (input?: { root?: string; play?: boolean }) => unityEditor.openWindow(input?.root?.trim() || (await activeRoot(orca)), input?.play === true))
+  handle('unity.editor.stop', async (input?: { root?: string }) => unityEditor.stop(input?.root?.trim() || (await activeRoot(orca))))
+  handle('unity.editor.compile', async (input?: { root?: string }) => unityEditor.compile(input?.root?.trim() || (await activeRoot(orca))))
+  handle('unity.editor.console', async (input?: { root?: string }) => unityEditor.console(input?.root?.trim() || (await activeRoot(orca))))
+  const unityRoot = async (root?: string) => root?.trim() || (await activeRoot(orca))
+  handle('unity.inspect', async (input?: { root?: string }) => unityProjects.inspect(await unityRoot(input?.root)))
+  handle('unity.health', async (input?: { root?: string }) => unityProjects.health(await unityRoot(input?.root)))
+  handle('unity.size', async (input?: { root?: string }) => unityProjects.size(await unityRoot(input?.root)))
+  handle('unity.cleanPreview', async (input?: { root?: string }) => unityProjects.cleanPreview(await unityRoot(input?.root)))
+  handle('unity.clean', async (input?: { root?: string; folders?: string[]; confirmed?: string[] }) => unityProjects.clean(await unityRoot(input?.root), input?.confirmed ?? input?.folders ?? []))
+  handle('unity.installPlan', async (input: { version: string; modules?: string[] }) => unityProjects.installPlan(input?.version ?? '', input?.modules ?? []))
+  handle('unity.installJob', async () => unityProjects.installJob())
+  handle('unity.licenses', async () => unityProjects.licenses())
+  handle('unity.editors', async () => unityProjects.editors())
+  handle('unity.modules', async (input: { version: string }) => unityProjects.modules(input?.version ?? ''))
+  handle('unity.installModules', async (input: { version: string; modules?: string[]; acceptEula?: boolean }) => unityProjects.installModules(input?.version ?? '', input?.modules ?? [], { acceptEula: input?.acceptEula }))
+  const unityPackages = createUnityPackages(unityCli, { lockHeld: nodeUnityLockHeld, isOneWayMirror, exists: existsSync })
+  handle('unity.package.inspect', async (input: { file: string }) => unityPackages.inspect(input?.file ?? ''))
+  handle('unity.package.import', async (input: { root?: string; file: string; confirmed?: boolean }) => unityPackages.import(input?.root?.trim() || (await activeRoot(orca)), input?.file ?? '', input?.confirmed))
+  handle('unity.package.export', async (input: { root?: string; paths: string[]; output: string; dependencies?: boolean }) => unityPackages.export(input?.root?.trim() || (await activeRoot(orca)), input?.paths ?? [], input?.output ?? '', input?.dependencies))
+  handle('unity.package.job', async () => ({ job: unityPackages.job() }))
+  const godotRequirements = createGodotRequirements({
+    godotDataDir: defaultGodotDataDir(childEnv()),
+    env: childEnv(),
+    exec: (file, args, env, timeoutMs) => run(file, args, undefined, timeoutMs, undefined, env),
+  })
+  const requirementsExe = async () => resolveGodotExecutable((await settings(orca)).godotExecutable) || undefined
+  handle('godot.requirements.status', async () => godotRequirements.status(await activeRoot(orca), await requirementsExe()))
+  handle('godot.requirements.install', async (input: { target: string; root?: string }) => godotRequirements.install(input?.root?.trim() || (await activeRoot(orca)), await requirementsExe(), input?.target ?? ''))
+  handle('godot.requirements.cancel', async () => godotRequirements.cancel())
+  handle('godot.requirements.job', async () => ({ job: godotRequirements.job() }))
 }
 
 export async function deactivate(): Promise<void> {
+  autoImport?.stop()
+  autoImport = null
+  try { await activeUnityAutoPrepare?.stop() } catch {}
+  activeUnityAutoPrepare = null
+  activeUnityPlay = null
+  try { await activeUnityBuild?.cancel() } catch {}
   for (const { child } of owned.values()) killWithFallback(child)
   owned.clear()
-  // The host reaps idle workers: the detached tunnel and remote AVD must outlive us; adoptOrphanTunnel re-claims the tunnel.
   await stopWeb()
 }
 
-export { gdUnitArgs, getSummary, parseAdbDevices, parseGitWorktrees, resolveGodotExecutable, resolveProjects }
+export { getSummary, parseAdbDevices, resolveGodotExecutable, resolveProjects }
 export { resolveAndroidDevice }
 
-async function streamSize(adb: string, serial: string): Promise<string> {
-  if (!/^(?!-)[A-Za-z0-9._:-]+$/.test(serial)) return ''
-  const size = await run(adb, ['-s', serial, 'shell', 'wm size'], undefined, 8000)
-  const m = size.stdout.match(/(\d+)x(\d+)/)
-  if (!m) return ''
-  let w = Number(m[1])
-  let h = Number(m[2])
-  const rot = await run(adb, ['-s', serial, 'shell', 'dumpsys input | grep -m1 SurfaceOrientation'], undefined, 8000)
-  const o = rot.stdout.match(/SurfaceOrientation:\s*(\d)/)
-  if (o && Number(o[1]) % 2 === 1) [w, h] = [h, w]
-  const scale = Math.min(1, 1280 / Math.max(w, h))
-  const even = (v: number) => Math.max(16, Math.round((v * scale) / 16) * 16)
-  return `${even(w)}x${even(h)}`
-}

@@ -2,12 +2,16 @@
   'use strict';
 
   const state = {
+    session: false,
     view: 'godot',
     busy: false,
     notice: null,
     projects: [],
     resolution: null,
     projectPath: '',
+    engine: null,
+    enginePrompt: null,
+    suggestions: [],
     manualPath: '',
     project: null,
     processes: [],
@@ -19,20 +23,12 @@
       adbPath: '',
       scrcpyPath: '',
       defaultProjectRoot: '',
-      remoteEnabled: false,
-      remoteDeviceTarget: '',
-      remoteAvdName: '',
-      remoteEmulatorBinary: ''
     },
     form: {
       godotExecutable: '',
       adbPath: '',
       scrcpyPath: '',
       defaultProjectRoot: '',
-      remoteEnabled: false,
-      remoteDeviceTarget: '',
-      remoteAvdName: '',
-      remoteEmulatorBinary: '',
       androidPackage: '',
       androidPreset: '',
       webPreset: '',
@@ -40,6 +36,8 @@
       customWebBuildCmd: ''
     },
     tools: null,
+    godots: null,
+    backView: 'godot',
     projectConfig: null,
     saveInfo: null,
     saveSel: {},
@@ -50,9 +48,9 @@
     android: null,
     androidJob: null,
     androidVersion: null,
+    androidOutDir: null,
     androidSerial: '',
     androidLoading: false,
-    sshTest: null,
     keepAwake: false,
     androidProgress: null,
     checklistOpen: null,
@@ -67,10 +65,6 @@
       webPreset: '',
       webOutputDir: 'build/web',
       customWebBuildCmd: '',
-      remoteEnabled: false,
-      remoteDeviceTarget: '',
-      remoteAvdName: '',
-      remoteEmulatorBinary: ''
     }
   };
 
@@ -83,15 +77,36 @@
     { key: 'androidPreset', label: 'Android export preset' },
     { key: 'webPreset', label: 'Web export preset' },
     { key: 'webOutputDir', label: 'Web output folder' },
-    { key: 'customWebBuildCmd', label: 'Custom Web build command' },
-    { key: 'remoteEnabled', label: 'Enable Remote SSH AVD' },
-    { key: 'remoteDeviceTarget', label: 'Remote SSH target' },
-    { key: 'remoteAvdName', label: 'Remote AVD name' },
-    { key: 'remoteEmulatorBinary', label: 'Remote emulator executable' }
+    { key: 'customWebBuildCmd', label: 'Custom Web build command' }
   ];
 
-  const SAVED_KEYS = ['godotExecutable','adbPath','scrcpyPath','defaultProjectRoot','remoteEnabled','remoteDeviceTarget','remoteAvdName','remoteEmulatorBinary'];
+  const SAVED_KEYS = ['godotExecutable','adbPath','scrcpyPath','defaultProjectRoot'];
   const PROJECT_KEYS = ['androidPackage','androidPreset','webPreset','webOutputDir','customWebBuildCmd'];
+
+  const ENGINE_LABELS = { godot: 'Godot', unity: 'Unity' };
+  const TABS_BY_ENGINE = { godot: ['godot', 'android', 'web', 'project-settings'], unity: ['unity', 'android', 'web', 'project-settings'] };
+
+  function engineLabel(engine) { return ENGINE_LABELS[engine] || ''; }
+
+  function activeEngine(state) {
+    const s = state || GB.state;
+    if (s.engine === 'godot' || s.engine === 'unity') return s.engine;
+    const res = s.resolution;
+    if (res && Array.isArray(res.projects)) {
+      const active = res.projects.find(function (p) { return p && p.active && (p.engine === 'godot' || p.engine === 'unity'); })
+        || res.projects.find(function (p) { return p && res.activePath && p.path === res.activePath && (p.engine === 'godot' || p.engine === 'unity'); });
+      if (active) return active.engine;
+    }
+    return null;
+  }
+
+  function tabsForEngine(engine) {
+    return (TABS_BY_ENGINE[engine] || TABS_BY_ENGINE.godot).slice();
+  }
+
+  function defaultViewForEngine(engine) {
+    return engine === 'unity' ? 'unity' : 'godot';
+  }
 
   function effectiveSettings() {
     const saved = state.saved || {};
@@ -112,11 +127,7 @@
       androidPreset: values.androidPreset || '',
       webPreset: values.webPreset || '',
       webOutputDir: values.webOutputDir || 'build/web',
-      customWebBuildCmd: values.customWebBuildCmd || '',
-      remoteEnabled: saved.remoteEnabled,
-      remoteDeviceTarget: trim(saved.remoteDeviceTarget),
-      remoteAvdName: trim(saved.remoteAvdName),
-      remoteEmulatorBinary: trim(saved.remoteEmulatorBinary)
+      customWebBuildCmd: values.customWebBuildCmd || ''
     };
   }
 
@@ -162,21 +173,246 @@
     views[name] = view;
   }
 
+  const RPC_DEFAULT_TIMEOUT_MS = 120000; // Orca's maximum
+  const RPC_MAX_RETRIES = 4;
+  const ACTIVITY_ATTRIBUTION_MS = 100;
+  const ACTIVITY_SHOW_AFTER_MS = 300;
+
+  function delay(ms) {
+    return new Promise(function (done) { setTimeout(done, ms); });
+  }
+
+  function errorCode(err) {
+    if (!err || typeof err !== 'object') return null;
+    return err.code || (err.error && err.error.code) || (err.data && err.data.code) || null;
+  }
+
+  function retryAfterMs(err) {
+    if (err && typeof err === 'object') {
+      const value = err.retryAfterMs != null ? err.retryAfterMs
+        : err.data && err.data.retryAfterMs != null ? err.data.retryAfterMs
+        : err.error && err.error.retryAfterMs != null ? err.error.retryAfterMs : null;
+      const n = Number(value);
+      if (value != null && isFinite(n) && n >= 0) return n;
+    }
+    return 1000;
+  }
+
   // Orca refuses host calls for a moment while it (re)approves a plugin; refused calls never ran, so retrying is safe.
+  // A rate_limited refusal likewise never ran; wait the server-provided delay (else 1s) and retry.
   function retry(call, left) {
     return call().catch(function (err) {
       const message = err && err.message ? err.message : String(err);
-      if (left > 0 && message.indexOf('current consent') >= 0) {
-        return new Promise(function (done) { setTimeout(done, 1000); }).then(function () { return retry(call, left - 1); });
+      if (left > 0 && errorCode(err) === 'rate_limited') {
+        return delay(retryAfterMs(err)).then(function () { return retry(call, left - 1); });
       }
-      throw new Error(message);
+      if (left > 0 && message.indexOf('current consent') >= 0) {
+        return delay(1000).then(function () { return retry(call, left - 1); });
+      }
+      throw err instanceof Error ? err : new Error(message);
     });
   }
 
+  // --- Activity bar: attributes RPC calls to the button click that started their chain ---
+
+  const activity = {
+    running: [], // { label, startedAt, showTimer, name, cancelling }
+    lastClick: null, // { label, at }
+    lastChain: null, // { label, startedAt, settledAt }
+    ticker: null,
+    shown: null,
+    cancellable: null, // string[] from work.cancellable, once known
+    cancelling: {} // name -> true after Cancel pressed (button hides, "Cancelling" shows)
+  };
+
+  function isCancellable(name) {
+    return !!(name && Array.isArray(activity.cancellable) && activity.cancellable.indexOf(name) >= 0);
+  }
+  function isCancelling(name) { return !!(name && activity.cancelling[name]); }
+  function ensureCancellable() {
+    if (activity.cancellable) return;
+    activity.cancellable = [];
+    try {
+      rpc('work.cancellable').then(function (r) {
+        const names = r && (r.names || (r.data && r.data.names));
+        activity.cancellable = Array.isArray(names) ? names : [];
+        paintActivity();
+        if (typeof set === 'function') set({});
+      }, function () { activity.cancellable = []; });
+    } catch (e) { activity.cancellable = []; }
+  }
+  function clearCancelling(name) {
+    if (!name) return;
+    delete activity.cancelling[name];
+    activity.running.forEach(function (e) { if (e.name === name) e.cancelling = false; });
+    paintActivity();
+  }
+  // Pressing Cancel hides the button at once and shows "Cancelling" until the work ends.
+  // A refused cancel (ok false) clears the flag again and shows its message.
+  function cancelWork(name) {
+    if (!name || activity.cancelling[name]) return Promise.resolve(null);
+    activity.cancelling[name] = true;
+    activity.running.forEach(function (e) { if (e.name === name) e.cancelling = true; });
+    paintActivity();
+    if (typeof set === 'function') set({});
+    return rpc('work.cancel', { name: name }).then(function (r) {
+      if (r && r.ok === false) {
+        clearCancelling(name);
+        notice(r.message || ('Could not cancel ' + name), false);
+        return r;
+      }
+      paintActivity();
+      if (typeof set === 'function') set({});
+      return r;
+    }, function (e) {
+      clearCancelling(name);
+      notice(errorText(e), false);
+      return null;
+    });
+  }
+  // HTML for a build card: Cancel button, or "Cancelling" once pressed.
+  function workCancelHtml(name) {
+    if (!name) return '';
+    if (isCancelling(name)) return '<span class="gb-small gb-muted" data-role="cancelling">Cancelling</span>';
+    return '<button type="button" class="gb-btn gb-btn-ghost gb-btn-sm" data-action="work-cancel" data-name="' + esc(name) + '"><span>Cancel</span></button>';
+  }
+
+  function activityLabelOf(target) {
+    const el = target && typeof target.closest === 'function' ? target.closest('button, [role="button"]') : null;
+    if (!el) return '';
+    const text = el.textContent != null ? String(el.textContent).replace(/\s+/g, ' ').trim() : '';
+    if (text) return text;
+    const aria = typeof el.getAttribute === 'function' ? el.getAttribute('aria-label') : null;
+    const title = typeof el.getAttribute === 'function' ? el.getAttribute('title') : null;
+    return aria || title || '';
+  }
+
+  function noteButtonClick(label, now) {
+    activity.lastClick = { label: String(label || ''), at: now == null ? Date.now() : now };
+  }
+
+  function onDocumentClick(event) {
+    const label = activityLabelOf(event && event.target);
+    if (label) noteButtonClick(label);
+  }
+
+  function activityBarEl() {
+    if (typeof document === 'undefined' || !document || typeof document.getElementById !== 'function') return null;
+    return document.getElementById('gb-activity');
+  }
+
+  function activityText(entry, now) {
+    const secs = Math.max(0, Math.floor((now - entry.startedAt) / 1000));
+    return 'Working: ' + entry.label + ' · ' + secs + 's';
+  }
+
+  function currentActivity(now) {
+    const t = now == null ? Date.now() : now;
+    let best = null;
+    activity.running.forEach(function (entry) {
+      if (t - entry.startedAt >= ACTIVITY_SHOW_AFTER_MS && (!best || entry.startedAt < best.startedAt)) best = entry;
+    });
+    return best;
+  }
+
+  function paintActivity() {
+    const entry = currentActivity();
+    activity.shown = entry;
+    const el = activityBarEl();
+    if (el) {
+      if (!el._gbCancelAttached && typeof el.addEventListener === 'function') {
+        el._gbCancelAttached = true;
+        el.addEventListener('click', function (event) {
+          const t = event && event.target && typeof event.target.closest === 'function' ? event.target.closest('[data-action="work-cancel"]') : null;
+          if (!t) return;
+          const name = (typeof t.getAttribute === 'function' && t.getAttribute('data-name')) || (t.dataset && t.dataset.name) || (entry && entry.name);
+          if (name) cancelWork(name);
+        });
+      }
+      if (entry) {
+        let html = esc(activityText(entry, Date.now()));
+        if (isCancellable(entry.name)) {
+          html += (entry.cancelling || isCancelling(entry.name))
+            ? ' <span data-role="cancelling">Cancelling</span>'
+            : ' <button type="button" class="gb-btn gb-btn-ghost gb-btn-sm gb-activity-cancel" data-action="work-cancel" data-name="' + esc(entry.name) + '">Cancel</button>';
+        }
+        if (isCancellable(entry.name)) setHtml(el, html); else setText(el, activityText(entry, Date.now()));
+        show(el, true);
+      } else {
+        show(el, false);
+      }
+    }
+    if (entry && !activity.ticker) {
+      const tick = function () {
+        activity.ticker = null;
+        paintActivity();
+      };
+      const elapsed = Date.now() - entry.startedAt;
+      const toNextSecond = 1000 - (elapsed % 1000) || 1000;
+      activity.ticker = setTimeout(tick, toNextSecond);
+    } else if (!entry && activity.ticker) {
+      clearTimeout(activity.ticker);
+      activity.ticker = null;
+    }
+  }
+
+  function beginActivity(now, name) {
+    const t = now == null ? Date.now() : now;
+    let label = null;
+    let startedAt = t;
+    if (activity.lastClick && t - activity.lastClick.at <= ACTIVITY_ATTRIBUTION_MS && activity.lastClick.label) {
+      label = activity.lastClick.label;
+      startedAt = activity.lastClick.at;
+    } else if (activity.lastChain && t - activity.lastChain.settledAt <= ACTIVITY_ATTRIBUTION_MS) {
+      label = activity.lastChain.label;
+      startedAt = activity.lastChain.startedAt;
+    }
+    if (!label) return null;
+    const entry = { label: label, startedAt: startedAt, showTimer: null, name: name || null, cancelling: isCancelling(name) };
+    entry.showTimer = setTimeout(paintActivity, Math.max(0, ACTIVITY_SHOW_AFTER_MS - (t - startedAt)));
+    activity.running.push(entry);
+    return entry;
+  }
+
+  function endActivity(entry) {
+    if (!entry) return;
+    const i = activity.running.indexOf(entry);
+    if (i >= 0) activity.running.splice(i, 1);
+    if (entry.showTimer) clearTimeout(entry.showTimer);
+    if (entry.name) delete activity.cancelling[entry.name];
+    activity.lastChain = { label: entry.label, startedAt: entry.startedAt, settledAt: Date.now() };
+    paintActivity();
+  }
+
+  function activityInfo() {
+    const entry = currentActivity();
+    return {
+      visible: !!entry,
+      label: entry ? entry.label : null,
+      text: entry ? activityText(entry, Date.now()) : null,
+      name: entry ? entry.name : null,
+      cancellable: entry ? isCancellable(entry.name) : false,
+      cancelling: entry ? !!(entry.cancelling || isCancelling(entry.name)) : false,
+      running: activity.running.length
+    };
+  }
+
+  if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {
+    document.addEventListener('click', onDocumentClick, true);
+  }
+
   function rpc(name, input, timeoutMs) {
-    return retry(function () {
-      return window.orca.plugin.request(name, input, timeoutMs ? { timeoutMs: timeoutMs } : undefined);
-    }, 4);
+    const entry = beginActivity(undefined, name);
+    const result = retry(function () {
+      return window.orca.plugin.request(name, input, { timeoutMs: timeoutMs ? timeoutMs : RPC_DEFAULT_TIMEOUT_MS });
+    }, RPC_MAX_RETRIES);
+    return result.then(function (value) {
+      endActivity(entry);
+      return value;
+    }, function (err) {
+      endActivity(entry);
+      throw err;
+    });
   }
 
   function esc(value) {
@@ -199,6 +435,7 @@
   function setText(node, text) {
     if (!node) return;
     const value = text == null ? '' : String(text);
+    if (window.GB && GB.i18n && typeof GB.i18n.handleSetText === 'function' && GB.i18n.handleSetText(node, value)) return;
     if (node.textContent !== value) node.textContent = value;
   }
 
@@ -299,8 +536,18 @@
     test: '<path d="M9 3h6"></path><path d="M10 3v6L5 19a2 2 0 0 0 1.8 3h10.4a2 2 0 0 0 1.8-3L14 9V3"></path><path d="M7.5 15h9"></path>',
     chevron: '<polyline points="6 9 12 15 18 9"></polyline>',
     wrench: '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"></path>',
+    help: '<circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><line x1="12" y1="17" x2="12.01" y2="17"></line>',
+    phone: '<rect x="5" y="2" width="14" height="20" rx="2"></rect><line x1="12" y1="18" x2="12.01" y2="18"></line>',
+    book: '<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path>',
+    sliders: '<line x1="4" y1="21" x2="4" y2="14"></line><line x1="4" y1="10" x2="4" y2="3"></line><line x1="12" y1="21" x2="12" y2="12"></line><line x1="12" y1="8" x2="12" y2="3"></line><line x1="20" y1="21" x2="20" y2="16"></line><line x1="20" y1="12" x2="20" y2="3"></line><line x1="1" y1="14" x2="7" y2="14"></line><line x1="9" y1="8" x2="15" y2="8"></line><line x1="17" y1="16" x2="23" y2="16"></line>',
     save: '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path><polyline points="17 21 17 13 7 13 7 21"></polyline><polyline points="7 3 7 8 15 8"></polyline>'
   };
+
+  function helpButton(section) {
+    let id = section || 'start';
+    if (id === 'devices') id = 'phones';
+    return '<span class="gb-info-wrap"><button type="button" class="gb-info-btn" data-action="info" data-section="' + esc(id) + '" aria-label="What is this?" title="What is this?" aria-haspopup="true" aria-expanded="false">i</button></span>';
+  }
 
   function icon(name) {
     const inner = ICONS[name];
@@ -340,17 +587,42 @@
     return e && e.message ? e.message : String(e);
   }
 
+  function pathKey(p) {
+    return String(p == null ? '' : p).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  }
+
+  function folderName(path) {
+    const parts = String(path || '').split(/[\\/]+/).filter(Boolean);
+    return parts[parts.length - 1] || String(path || '');
+  }
+
   const GB = {
     state: state,
     SETTING_NAMES: SETTING_NAMES,
     SAVED_KEYS: SAVED_KEYS,
     PROJECT_KEYS: PROJECT_KEYS,
     effectiveSettings: effectiveSettings,
+    engineLabel: engineLabel,
+    activeEngine: activeEngine,
+    tabsForEngine: tabsForEngine,
+    defaultViewForEngine: defaultViewForEngine,
+    ENGINE_LABELS: ENGINE_LABELS,
     set: set,
     registerView: registerView,
     views: views,
     rpc: rpc,
     retry: retry,
+    noteButtonClick: noteButtonClick,
+    onDocumentClick: onDocumentClick,
+    activityInfo: activityInfo,
+    cancelWork: cancelWork,
+    clearCancelling: clearCancelling,
+    isCancellable: isCancellable,
+    isCancelling: isCancelling,
+    workCancelHtml: workCancelHtml,
+    ensureCancellable: ensureCancellable,
+    paintActivity: paintActivity,
+    RPC_DEFAULT_TIMEOUT_MS: RPC_DEFAULT_TIMEOUT_MS,
     esc: esc,
     q: q,
     setText: setText,
@@ -362,9 +634,12 @@
     setHtml: setHtml,
     setClass: setClass,
     icon: icon,
+    helpButton: helpButton,
     notice: notice,
     warn: warn,
     errorText: errorText,
+    pathKey: pathKey,
+    folderName: folderName,
     actions: {}
   };
 

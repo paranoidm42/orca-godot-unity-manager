@@ -1,0 +1,25 @@
+{
+  "success": true,
+  "command": "assets inspect",
+  "data": {
+    "count": 2,
+    "totalSize": 6,
+    "signed": false,
+    "entries": [
+      {
+        "path": "Assets/PkgProbe",
+        "guid": "f70b895595c2e88448f092093aea0fe7",
+        "size": 0,
+        "hasPreview": false
+      },
+      {
+        "path": "Assets/PkgProbe/note.txt",
+        "guid": "3ef4dd7473bc79b4891df2dfde9e3c0a",
+        "size": 6,
+        "hasPreview": false
+      }
+    ]
+  },
+  "errors": [],
+  "warnings": []
+}

@@ -1,0 +1,26 @@
+{
+  "success": true,
+  "command": "editors",
+  "data": {
+    "items": [
+      {
+        "version": "6000.7.0f1",
+        "alias": "6.7.0f1",
+        "architecture": "x86_64",
+        "location": "C:\\Program Files\\Unity\\Hub\\Editor\\6000.7.0f1\\Editor\\Unity.exe",
+        "modules": "Android, Android SDK & NDK Tools, OpenJDK",
+        "moduleNames": [
+          "Android",
+          "Android SDK & NDK Tools",
+          "OpenJDK"
+        ],
+        "default": false
+      }
+    ],
+    "total": 1,
+    "nextPage": null,
+    "partial": false
+  },
+  "errors": [],
+  "warnings": []
+}

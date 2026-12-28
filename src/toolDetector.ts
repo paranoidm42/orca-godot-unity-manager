@@ -304,6 +304,54 @@ async function detectOne(tool: ToolName, deps: DetectorDeps): Promise<DetectedTo
   return null
 }
 
+export interface GodotExecutableInfo {
+  path: string
+  version: string
+}
+
+export function godotVersionFromName(name: string): string {
+  const match = name.match(/v?(\d+\.\d+(?:\.\d+)?)/i)
+  return match ? match[1] : ''
+}
+
+function isGodotExecutableName(name: string, pathEnv: PathEnv): boolean {
+  if (/mono/i.test(name)) return false
+  if (pathEnv.platform === 'win32') return /^Godot.*\.exe$/i.test(name)
+  if (/\.(zip|txt|pck|md|json)$/i.test(name)) return false
+  return /^(godot|org\.godotengine\.godot)/i.test(name)
+}
+
+/** Every Godot executable on PATH, in known locations, in extraDirs and in the scan folders (plus their Godot* subfolders). */
+export async function listGodots(deps: DetectorDeps, extraDirs: readonly string[] = []): Promise<GodotExecutableInfo[]> {
+  const p = pathFor(deps.env)
+  const windows = deps.env.platform === 'win32'
+  const key = (path: string) => (windows ? path.toLowerCase() : path)
+  const found = new Map<string, string>()
+  const add = (path: string) => { if (!found.has(key(path))) found.set(key(path), path) }
+
+  for (const name of ['godot', 'godot4']) {
+    const discovered = await deps.which(name).catch(() => null)
+    if (discovered !== null && deps.exists(discovered)) add(discovered)
+  }
+  for (const candidate of candidatePaths('godot', deps.env)) {
+    if (deps.exists(candidate.path)) add(candidate.path)
+  }
+  for (const dir of [...extraDirs, ...godotScanDirs(deps.env)]) {
+    for (const entry of deps.listDir(dir) ?? []) {
+      if (isGodotExecutableName(entry, deps.env)) add(p.join(dir, entry))
+      else if (/^godot/i.test(entry)) {
+        for (const file of deps.listDir(p.join(dir, entry)) ?? []) {
+          if (isGodotExecutableName(file, deps.env)) add(p.join(dir, entry, file))
+        }
+      }
+    }
+  }
+  // Windows ships each version twice; keep the console build, whose output the plugin can read.
+  return [...found.values()]
+    .filter((path) => !windows || /_console\.exe$/i.test(path) || !found.has(key(path.replace(/\.exe$/i, '_console.exe'))))
+    .map((path) => ({ path, version: godotVersionFromName(p.basename(path)) || godotVersionFromName(p.basename(p.dirname(path))) }))
+}
+
 export async function detectTools(
   deps: DetectorDeps,
   names: readonly ToolName[] = ['godot', 'adb', 'scrcpy']

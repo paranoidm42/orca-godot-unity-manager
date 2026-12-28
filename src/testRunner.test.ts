@@ -48,7 +48,7 @@ function createFakeFs(dirs: Map<string, Entry[]>, files: Set<string>) {
 test('detects gdUnit4', () => {
   const fs = createFakeFs(
     new Map<string, Entry[]>(),
-    new Set(['/p/addons/gdUnit4/runtest.gd']),
+    new Set(['/p/addons/gdUnit4/bin/GdUnitCmdTool.gd']),
   )
 
   const info = detectTests(fs, '/p')
@@ -75,7 +75,7 @@ test('prefers gdUnit4 when both runners are present', () => {
   const fs = createFakeFs(
     new Map<string, Entry[]>(),
     new Set([
-      '/p/addons/gdUnit4/runtest.gd',
+      '/p/addons/gdUnit4/bin/GdUnitCmdTool.gd',
       '/p/addons/gut/gut_cmdln.gd',
     ]),
   )
@@ -100,7 +100,7 @@ test('reports no runner when no known runner is present', () => {
 
 test('builds addon paths for Windows roots with trailing backslashes', () => {
   const base = 'C:\\proj\\game'
-  const files = new Set(['C:/proj/game/addons/gdUnit4/runtest.gd'])
+  const files = new Set(['C:/proj/game/addons/gdUnit4/bin/GdUnitCmdTool.gd'])
 
   for (const root of [base, base + '\\', base + '\\\\']) {
     const fs = createFakeFs(new Map<string, Entry[]>(), files)
@@ -126,7 +126,7 @@ test('collects suites from tests and test, skips excluded and hidden folders, an
     ['/p/test/integration', []],
   ])
 
-  const fs = createFakeFs(dirs, new Set(['/p/addons/gdUnit4/runtest.gd']))
+  const fs = createFakeFs(dirs, new Set(['/p/addons/gdUnit4/bin/GdUnitCmdTool.gd']))
   const info = detectTests(fs, '/p')
 
   assert.equal(info.runner, 'gdunit4')
@@ -183,7 +183,7 @@ test('caps suites at 40 after sorting', () => {
 
   dirs.set('/p/tests', topEntries)
 
-  const fs = createFakeFs(dirs, new Set(['/p/addons/gdUnit4/runtest.gd']))
+  const fs = createFakeFs(dirs, new Set(['/p/addons/gdUnit4/bin/GdUnitCmdTool.gd']))
   const info = detectTests(fs, '/p')
 
   allIds.sort((a, b) => a.localeCompare(b))
@@ -201,9 +201,10 @@ test('builds exact gdUnit4 arguments', () => {
     '--path',
     '/p',
     '-s',
-    'res://addons/gdUnit4/runtest.gd',
+    'res://addons/gdUnit4/bin/GdUnitCmdTool.gd',
     '-a',
     'res://tests/unit/sim',
+    '--ignoreHeadlessMode',
   ])
 })
 

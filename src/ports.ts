@@ -36,7 +36,3 @@ export interface CommandRunner {
 }
 
 /** Result shape shared by device and remote-provider operations. */
-export interface ProviderResult {
-  ok: boolean
-  message: string
-}

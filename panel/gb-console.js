@@ -47,7 +47,7 @@
     if (visible.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'gb-console-empty';
-      empty.textContent = 'No output yet.';
+      empty.textContent = GB.i18n ? GB.i18n.translate('No output yet.') : 'No output yet.'; // the log area itself is never translated
       body.appendChild(empty);
     } else {
       for (const line of visible) {
@@ -92,7 +92,7 @@
         '<div class="gb-card-head">' +
           '<div class="gb-card-title">' +
             GB.icon('terminal') +
-            '<span>Live logs</span>' +
+            GB.helpButton('console') + '<span>Live logs</span>' +
             '<span data-role="count" class="gb-muted gb-small">0/0</span>' +
           '</div>' +
           '<div class="gb-card-actions">' +

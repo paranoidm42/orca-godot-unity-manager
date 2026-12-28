@@ -1,0 +1,12 @@
+{
+  "success": false,
+  "command": "projects size",
+  "data": null,
+  "errors": [
+    {
+      "code": "NOT_A_PROJECT",
+      "message": "Not a Unity project (ProjectVersion.txt not found at C:\\Users\\tester\\orca-plugins\\godot-builder-public)."
+    }
+  ],
+  "warnings": []
+}

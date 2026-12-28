@@ -3,6 +3,7 @@
 
   const GB = window.GB;
   let webPoll;
+  let processPoll;
   let androidJobPoll;
   let androidInspectSeq = 0;
 
@@ -22,8 +23,37 @@
     GB.set({ form: { ...GB.state.form, ...form } });
   }
 
+  function hasRunningProcess() {
+    return (GB.state.processes || []).some((p) => p && p.status === 'running');
+  }
+
+  async function refreshProcesses() {
+    try {
+      const result = await GB.rpc('game.processes', undefined);
+      if (result && Array.isArray(result.processes)) {
+        // The worker lists only running processes. Keep finished ones (test results live there) and close those that vanished.
+        const live = new Set(result.processes.map((p) => p.id));
+        const ended = (GB.state.processes || []).filter((p) => !live.has(p.id));
+        const justEnded = ended.some((p) => p.status === 'running');
+        GB.set({ processes: GBLogic.boundedProcessList([...result.processes, ...ended.map((p) => (p.status === 'running' ? { ...p, status: 'exited' } : p))]) });
+        if (justEnded) await refreshSaves(); // Fresh Run and Restore stay locked until the save info says the game is gone
+      }
+    } catch (error) {}
+    return hasRunningProcess();
+  }
+
+  function scheduleProcessPoll() {
+    clearTimeout(processPoll);
+    processPoll = setTimeout(async () => {
+      const running = await refreshProcesses();
+      if (running) scheduleProcessPoll();
+      else processPoll = undefined;
+    }, 3000);
+  }
+
   function upsertProcess(process) {
     GB.set({ processes: GBLogic.upsertProcessList(GB.state.processes, process) });
+    if (process && process.status === 'running') scheduleProcessPoll();
   }
 
   function addOutput(line) {
@@ -65,6 +95,7 @@
       const r = await GB.rpc('android.job');
       GB.set({ androidJob: r.job });
       if (GB.state.androidVersion === null && r.version) GB.set({ androidVersion: { ...r.version } });
+      if (GB.state.androidOutDir == null && r.outputDir != null) GB.set({ androidOutDir: r.outputDir });
       if (r.job) {
         const elapsed = Math.max(0, Math.round((Date.now() - r.job.startedAt) / 1000));
         GB.set({
@@ -143,22 +174,45 @@
     }
   }
 
-  async function selectProject(path) {
+  async function selectProject(path, engine) {
     GB.set({ busy: true });
     try {
-      const result = await GB.rpc('game.selectProject', { path });
-      if (!result.ok) throw new Error(result.message);
-      GB.set({ projectPath: path });
-      GB.set({ androidJob: null, androidVersion: null });
+      const payload = engine ? { path: path, engine: engine } : { path: path };
+      const result = await GB.rpc('game.selectProject', payload);
+      if (!result.ok) {
+        if (Array.isArray(result.needsEngine) && result.needsEngine.length) {
+          GB.set({ enginePrompt: { path: path, engines: result.needsEngine.slice() }, suggestions: [], session: false, view: 'home' });
+          return false;
+        }
+        if (Array.isArray(result.suggestions) && result.suggestions.length) {
+          GB.set({ suggestions: result.suggestions.slice(), enginePrompt: null, session: false, view: 'home' });
+          return false;
+        }
+        throw new Error(result.message);
+      }
+      const chosen = result.engine === 'godot' || result.engine === 'unity' ? result.engine
+        : engine === 'godot' || engine === 'unity' ? engine : null;
+      // Show the new project at once; until the refresh lands, the tabs would otherwise load the old one.
+      const known = ((GB.state.resolution && GB.state.resolution.projects) || []).map((p) => ({ ...p, active: GB.pathKey(p.path) === GB.pathKey(path) }));
+      GB.set({ projectPath: path, enginePrompt: null, suggestions: [], resolution: { projects: known, activePath: path, branch: '' } });
+      GB.set({ engine: chosen });
+      // The view is chosen here only: setting it again after the refreshes threw the user back from a tab they had just opened.
+      GB.set({ androidJob: null, androidVersion: null, androidOutDir: null, session: true, view: GB.defaultViewForEngine(chosen || GB.activeEngine(GB.state)) });
       setNotice(result.message);
       await refreshProjects();
       await refreshProject();
+      if (!chosen) GB.set({ engine: GB.activeEngine(GB.state) });
+      return true;
     } catch (error) {
       setNotice(GB.errorText(error), false);
+      return false;
     } finally {
       GB.set({ busy: false });
     }
   }
+
+  function clearEnginePrompt() { GB.set({ enginePrompt: null }); }
+  function clearSuggestions() { GB.set({ suggestions: [] }); }
 
   async function runGodot(mode) {
     GB.set({ busy: true });
@@ -166,6 +220,7 @@
       const result = await GB.rpc('game.run', { mode });
       if (result.process) upsertProcess(result.process);
       setNotice(result.message, result.ok);
+      scheduleProcessPoll();
       await refreshProject();
     } catch (error) {
       setNotice(GB.errorText(error), false);
@@ -174,12 +229,13 @@
     }
   }
 
-  async function restartGles3() {
+  async function restartGodot() {
     GB.set({ busy: true });
     try {
-      const result = await GB.rpc('game.restartGles3', undefined);
+      const result = await GB.rpc('game.restartGodot', undefined);
       if (result.process) upsertProcess(result.process);
       setNotice(result.message, result.ok);
+      scheduleProcessPoll();
     } catch (error) {
       setNotice(GB.errorText(error), false);
     } finally {
@@ -308,9 +364,16 @@
   async function stopProcess(id) {
     try {
       const result = await GB.rpc('game.stop', { id });
-      setNotice(result.message, result.ok);
+      if (result && typeof result.message === 'string' && result.message.includes('No owned child process')) {
+        await refreshProcesses();
+        setNotice('Already stopped.', true);
+      } else {
+        setNotice(result.message, result.ok);
+      }
+      scheduleProcessPoll();
     } catch (error) {
       setNotice(GB.errorText(error), false);
+      scheduleProcessPoll();
     }
   }
 
@@ -328,38 +391,6 @@
       setNotice(GB.errorText(error), false);
     } finally {
       if (seq === androidInspectSeq) GB.set({ androidLoading: false });
-    }
-  }
-
-  async function testSsh() {
-    GB.set({ busy: true });
-    try {
-      const result = await GB.rpc('android.testSsh', undefined, 15000);
-      GB.set({ sshTest: result });
-      setNotice(result.message, result.ok, result.hint);
-    } catch (error) {
-      setNotice(GB.errorText(error), false);
-    } finally {
-      GB.set({ busy: false });
-    }
-  }
-
-  // A port or key cannot go on the user@host string, so they are written to ~/.ssh/config under a gb-… name that replaces the target.
-  async function applySshOptions(port, key, jump) {
-    const host = String((GB.state.form && GB.state.form.remoteDeviceTarget) || '').trim();
-    if (!host) return setNotice('Type the SSH target (user@host) first.', false);
-    if (host.startsWith('gb-')) return setNotice('Type the real user@host again to change its port or key.', false);
-    GB.set({ busy: true });
-    try {
-      const result = await GB.rpc('server.connect', { host, port: String(port || '').trim(), key: String(key || '').trim(), jump: String(jump || '').trim() }, 60000);
-      if (!result.ok) return setNotice(result.message, false);
-      GB.set({ form: { ...(GB.state.form || {}), remoteDeviceTarget: result.target } });
-      await saveSettings();
-      setNotice(result.message, true);
-    } catch (error) {
-      setNotice(GB.errorText(error), false);
-    } finally {
-      GB.set({ busy: false });
     }
   }
 
@@ -408,30 +439,6 @@
     }
   }
 
-  let deviceWait = 0;
-  const DEVICE_WAIT_MS = 120000;
-  const DEVICE_POLL_MS = 3000;
-
-  // start=false only cancels a running wait (e.g. after Stop remote AVD).
-  async function waitForDevice(start) {
-    const token = ++deviceWait;
-    if (!start) return;
-    const startedAt = Date.now();
-    while (token === deviceWait && Date.now() - startedAt < DEVICE_WAIT_MS) {
-      GB.set({ notice: { tone: 'neutral', text: `Waiting for the Android device to come online… ${Math.round((Date.now() - startedAt) / 1000)}s`, hint: null } });
-      await new Promise((resolve) => setTimeout(resolve, DEVICE_POLL_MS));
-      if (token !== deviceWait) return;
-      await refreshAndroid();
-      if (GB.state.android && GB.state.android.connected) {
-        setNotice(`Android device online: ${GB.state.androidSerial}`, true);
-        return;
-      }
-    }
-    if (token === deviceWait) {
-      setNotice('The Android device did not come online within 2 minutes. Check that both the remote AVD and the ADB tunnel are running, then press Refresh Devices.', false);
-    }
-  }
-
   async function androidAction(name, action) {
     GB.set({ busy: true });
     const operation = name === 'build'
@@ -463,12 +470,6 @@
       }
       setNotice(result.message, result.ok);
       // The emulator boots and adb notices it tens of seconds after Start returns; keep refreshing until it is online.
-      if (name === 'avd' || name === 'tunnel') {
-        // Worker replies: AVD start prints STARTED / ALREADY_RUNNING, tunnel start says 'tunnel active' / 'already listening'; stops say neither.
-        const started = /\bSTARTED\b|\bALREADY_RUNNING\b|tunnel active|already listening/i.test(result.message || '');
-        const starting = result.ok && started && !(result.state && result.state.connected);
-        void waitForDevice(starting);
-      }
       if (operation) {
         if ((name === 'build' || name === 'buildAab') && result.ok) {
           void refreshBuildJob();
@@ -486,51 +487,75 @@
       setNotice(GB.errorText(error), false);
       if (operation) GB.set({ androidProgress: { operation, status: 'failed', message: GB.errorText(error) } });
     } finally {
+      scheduleProcessPoll(); // logcat and scrcpy are processes too
       GB.set({ busy: false });
     }
   }
 
-  async function saveSettings() {
+  async function refreshGodots() {
+    try {
+      const godots = await GB.rpc('tools.godots', undefined, 20000);
+      GB.set({ godots });
+    } catch (error) {
+      setNotice(GB.errorText(error), false);
+    }
+  }
+
+  async function godotVersionOp(method, path) {
+    GB.set({ busy: true });
+    try {
+      const result = await GB.rpc(method, { path: path || '' }, 120000);
+      if (result && Array.isArray(result.items)) {
+        GB.set({ godots: GB.state.godots ? { ...GB.state.godots, items: result.items } : { items: result.items, selected: '' } });
+      }
+      if (result && result.message) setNotice(result.message, !!result.ok);
+      if (result && result.ok) await refreshTools(false);
+      return result;
+    } catch (error) {
+      setNotice(GB.errorText(error), false);
+      return null;
+    } finally {
+      GB.set({ busy: false });
+    }
+  }
+
+  async function setProjectGodot(path) {
+    GB.set({ busy: true });
+    try {
+      const result = await GB.rpc('project.setGodot', { path: path || '' });
+      setNotice(result.message, result.ok);
+      if (result.ok) {
+        GB.set({ godots: GB.state.godots ? { ...GB.state.godots, selected: result.selected || '' } : GB.state.godots });
+        await refreshProjectConfig();
+        await refreshTools(false);
+      }
+    } catch (error) {
+      setNotice(GB.errorText(error), false);
+    } finally {
+      GB.set({ busy: false });
+    }
+  }
+
+  async function saveGlobalSettings() {
     GB.set({ busy: true });
     try {
       const form = GB.state.form;
       const saved = {};
       for (const key of GB.SAVED_KEYS) {
-        const value = key === 'remoteEnabled'
-          ? form.remoteEnabled === true
-          : String(form[key] ?? '').trim();
+        // The Godot version list owns the default (godots.setDefault) and the
+        // default project root field is gone: never write stale form values over them.
+        if (key === 'godotExecutable' || key === 'defaultProjectRoot') continue;
+        const value = String(form[key] ?? '').trim();
         saved[key] = value;
         await window.orca.settings.set(key, value);
       }
-      GB.set({ saved, sshTest: null });
-
-      if (GB.state.projectConfig?.hasProject) {
-        const r = await GB.rpc('project.saveOverride', {
-          values: {
-            androidPackage: String(form.androidPackage ?? '').trim(),
-            androidPreset: String(form.androidPreset ?? '').trim(),
-            webPreset: String(form.webPreset ?? '').trim(),
-            webOutputDir: String(form.webOutputDir ?? '').trim(),
-            customWebBuildCmd: String(form.customWebBuildCmd ?? '').trim()
-          }
-        });
-        if (!r.ok) {
-          setNotice(r.message, false);
-          return;
-        }
-        if (r.config) GB.set({ projectConfig: r.config });
-      }
-
+      GB.set({ saved });
       await refreshTools(false);
       await refreshProjectConfig();
       recompute();
       const warnings = GBLogic.settingsWarnings(GB.state.settings);
-      if (warnings.length > 0) {
-        GB.warn(`Settings saved with warnings: ${warnings.join(' ')}`);
-      } else {
-        setNotice('Godot Builder settings saved.');
-      }
-
+      if (warnings.length > 0) GB.warn(`Settings saved with warnings: ${warnings.join(' ')}`);
+      else setNotice('Global settings saved.');
       await refreshProjects();
       await refreshProject();
       if (GB.state.android !== null || GB.state.view === 'android') await refreshAndroid();
@@ -541,6 +566,36 @@
       GB.set({ busy: false });
     }
   }
+
+  async function saveProjectSettings() {
+    GB.set({ busy: true });
+    try {
+      if (!GB.state.projectConfig?.hasProject) return;
+      const form = GB.state.form;
+      const r = await GB.rpc('project.saveOverride', {
+        values: {
+          androidPackage: String(form.androidPackage ?? '').trim(),
+          androidPreset: String(form.androidPreset ?? '').trim(),
+          webPreset: String(form.webPreset ?? '').trim(),
+          webOutputDir: String(form.webOutputDir ?? '').trim(),
+          customWebBuildCmd: String(form.customWebBuildCmd ?? '').trim()
+        }
+      });
+      if (!r.ok) { setNotice(r.message, false); return; }
+      if (r.config) GB.set({ projectConfig: r.config });
+      await refreshProjectConfig();
+      recompute();
+      setNotice('Project settings saved.');
+      await refreshProject();
+      if (GB.state.android !== null || GB.state.view === 'android') await refreshAndroid();
+      if (GB.state.web !== null || GB.state.view === 'web') await refreshWeb();
+    } catch (error) {
+      setNotice(GB.errorText(error), false);
+    } finally {
+      GB.set({ busy: false });
+    }
+  }
+
 
   async function copyConsole() {
     const visible = GBLogic.filterConsoleOutput(GB.state.output, GB.state.logFilter, GB.state.logStream)
@@ -583,7 +638,7 @@
       const saved = {};
       for (const key of GB.SAVED_KEYS) {
         const raw = storedSettings[key];
-        saved[key] = key === 'remoteEnabled' ? raw === true : (typeof raw === 'string' ? raw : '');
+        saved[key] = typeof raw === 'string' ? raw : '';
       }
 
       GB.set({ saved, form: { ...GB.state.form, ...saved } });
@@ -593,7 +648,18 @@
     }
 
     void refreshTools(false);
-    void Promise.all([refreshProjects(), refreshProject()]);
+    void refreshAndroid();
+    void (async function () {
+      void refreshProject();
+      await refreshProjects();
+      const resolution = GB.state.resolution;
+      const activePath = resolution && resolution.activePath;
+      const projects = resolution && Array.isArray(resolution.projects) ? resolution.projects : [];
+      const hasProjectFile = projects.some(function (project) {
+        return project && project.path === activePath && project.hasProjectFile;
+      });
+      if (activePath && hasProjectFile) { const eng = GB.activeEngine ? GB.activeEngine(GB.state) : null; const v = GB.defaultViewForEngine(eng); GB.set(['devices', 'settings'].includes(GB.state.view) ? { session: true, engine: eng, backView: v } : { session: true, engine: eng, view: v }); }
+    })();
   }
 
   GB.actions = {
@@ -604,8 +670,11 @@
     refreshSaves,
     detectTools,
     selectProject,
+    clearEnginePrompt,
+    clearSuggestions,
     runGodot,
-    restartGles3,
+    restartGodot,
+    restartGles3: restartGodot,
     runTests,
     freshRun,
     createSnapshot,
@@ -614,16 +683,18 @@
     toggleFile,
     selectFiles,
     stopProcess,
+    refreshProcesses,
     refreshAndroid,
-    testSsh,
-    applySshOptions,
     refreshWeb,
-    applyWebState,
     webAction,
     copyWebUrl,
     openWebUrl,
     androidAction,
-    saveSettings,
+    saveGlobalSettings,
+    saveProjectSettings,
+    refreshGodots,
+    godotVersionOp,
+    setProjectGodot,
     copyConsole,
     setChecklistOpen,
     upsertProcess,

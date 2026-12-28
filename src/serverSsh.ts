@@ -4,9 +4,10 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { SSH_TARGET_RE } from './validate.ts';
+import type { EngineId } from './engines/engine';
 
 export type ConnectResult = { ok: boolean; message: string; target: string; os: 'posix' | 'windows'; home: string };
-export type BrowseResult = { ok: boolean; message: string; path: string; parent: string; isProject: boolean; entries: { name: string; path: string; isProject: boolean }[] };
+export type BrowseResult = { ok: boolean; message: string; path: string; parent: string; isProject: boolean; engine: EngineId | null; entries: { name: string; path: string; isProject: boolean; engine: EngineId | null }[] };
 
 
 function lastNonEmptyLine(text: string): string {
@@ -182,7 +183,7 @@ export function createServerSsh(deps: { env: NodeJS.ProcessEnv; home?: string; e
   };
 
   const browse = async (input: { target: string; os: 'posix' | 'windows'; path?: string }): Promise<BrowseResult> => {
-    const failResult = (message: string): BrowseResult => ({ ok: false, message, path: '', parent: '', isProject: false, entries: [] });
+    const failResult = (message: string): BrowseResult => ({ ok: false, message, path: '', parent: '', isProject: false, engine: null, entries: [] });
     const target = (input.target ?? '').trim();
     if (!target || /\s/.test(target) || !SSH_TARGET_RE.test(target)) {
       return failResult('Invalid server');
@@ -191,11 +192,11 @@ export function createServerSsh(deps: { env: NodeJS.ProcessEnv; home?: string; e
     let remoteCmd: string;
     let isWindows = input.os === 'windows';
     if (isWindows) {
-      const script = `[Console]::OutputEncoding=[Text.Encoding]::UTF8; $p=${psQuoteSingle(rawPath)}; if ($p -eq '~') { $p=$env:USERPROFILE } elseif ($p.StartsWith('~/')) { $p=Join-Path $env:USERPROFILE $p.Substring(2) }; try { Set-Location -LiteralPath $p -ErrorAction Stop } catch { exit 3 }; (Get-Location).Path; if (Test-Path -LiteralPath 'project.godot') {'P'} else {'N'}; Get-ChildItem -Directory | ForEach-Object { if (Test-Path -LiteralPath (Join-Path $_.FullName 'project.godot')) {'P:'+$_.Name} else {'D:'+$_.Name} }`;
+      const script = `[Console]::OutputEncoding=[Text.Encoding]::UTF8; $p=${psQuoteSingle(rawPath)}; if ($p -eq '~') { $p=$env:USERPROFILE } elseif ($p.StartsWith('~/')) { $p=Join-Path $env:USERPROFILE $p.Substring(2) }; try { Set-Location -LiteralPath $p -ErrorAction Stop } catch { exit 3 }; (Get-Location).Path; if (Test-Path -LiteralPath 'project.godot') {'P'} elseif ((Test-Path -LiteralPath 'ProjectSettings/ProjectVersion.txt') -and (Test-Path -LiteralPath 'Assets')) {'U'} else {'N'}; Get-ChildItem -Directory | ForEach-Object { if (Test-Path -LiteralPath (Join-Path $_.FullName 'project.godot')) {'P:'+$_.Name} elseif ((Test-Path -LiteralPath (Join-Path (Join-Path $_.FullName 'ProjectSettings') 'ProjectVersion.txt')) -and (Test-Path -LiteralPath (Join-Path $_.FullName 'Assets'))) {'U:'+$_.Name} else {'D:'+$_.Name} }`;
       remoteCmd = `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePs(script)}`;
     } else {
       const q = quoteRemotePath(rawPath);
-      remoteCmd = `cd ${q} 2>/dev/null || exit 3; pwd -P; if [ -f project.godot ]; then echo P; else echo N; fi; for d in */; do [ -d "$d" ] || continue; n="\${d%/}"; if [ -f "$d/project.godot" ]; then echo "P:$n"; else echo "D:$n"; fi; done`;
+      remoteCmd = `cd ${q} 2>/dev/null || exit 3; pwd -P; if [ -f project.godot ]; then echo P; elif [ -f ProjectSettings/ProjectVersion.txt ] && [ -d Assets ]; then echo U; else echo N; fi; for d in */; do [ -d "$d" ] || continue; n="\${d%/}"; if [ -f "$d/project.godot" ]; then echo "P:$n"; elif [ -f "$d/ProjectSettings/ProjectVersion.txt" ] && [ -d "$d/Assets" ]; then echo "U:$n"; else echo "D:$n"; fi; done`;
     }
     const res = await exec(sshExe, ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', target, remoteCmd], env, 30000);
     if (res.code === 3) return failResult('Folder not found on the server');
@@ -209,20 +210,20 @@ export function createServerSsh(deps: { env: NodeJS.ProcessEnv; home?: string; e
     while (idx < lines.length && !lines[idx].trim()) idx++;
     const marker = (lines[idx] ?? '').trim();
     idx++;
-    const isProject = marker === 'P';
-    const raw: { name: string; isProject: boolean }[] = [];
+    const engines: Record<string, EngineId> = { P: 'godot', U: 'unity' };
+    const markerEngine = engines[marker] ?? null;
+    const isProject = markerEngine !== null;
+    const raw: { name: string; isProject: boolean; engine: EngineId | null }[] = [];
     for (; idx < lines.length; idx++) {
       const line = lines[idx];
       if (!line) continue;
-      let kind = '';
-      let name = '';
-      if (line.startsWith('P:')) { kind = 'P'; name = line.slice(2); }
-      else if (line.startsWith('D:')) { kind = 'D'; name = line.slice(2); }
-      else continue;
+      if (!/^[PUD]:/.test(line)) continue;
+      const engine = engines[line[0]] ?? null;
+      const name = line.slice(2);
       if (!name) continue;
       if (hasControl(name)) continue;
       if (name.startsWith('.')) continue;
-      raw.push({ name, isProject: kind === 'P' });
+      raw.push({ name, isProject: engine !== null, engine });
     }
     if (isWindows) remotePath = remotePath.replace(/\\/g, '/');
     let normalized: string;
@@ -252,13 +253,13 @@ export function createServerSsh(deps: { env: NodeJS.ProcessEnv; home?: string; e
     }
     const base = isWindows ? normalized.replace(/\/+$/, '') : normalized;
     const entries = raw
-      .map((e) => ({ name: e.name, isProject: e.isProject, path: base === '/' ? '/' + e.name : base + '/' + e.name }))
+      .map((e) => ({ name: e.name, isProject: e.isProject, engine: e.engine, path: base === '/' ? '/' + e.name : base + '/' + e.name }))
       .sort((a, b) => {
         if (a.isProject !== b.isProject) return a.isProject ? -1 : 1;
         return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
       })
       .slice(0, 300);
-    return { ok: true, message: '', path: normalized, parent, isProject, entries };
+    return { ok: true, message: '', path: normalized, parent, isProject, engine: markerEngine, entries };
   };
 
   return { connect, browse };

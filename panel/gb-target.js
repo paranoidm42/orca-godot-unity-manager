@@ -1,25 +1,37 @@
 (function () {
   'use strict';
   var containerEl = null;
-  var lastHtml = '';
-  var state = { resolution: null, busy: false };
-  var typedPath = '', picking = false, message = '', shownPath = '', pendingBranch = '';
-  var moreOpen = false;
+  var selectsEl = null;
+  var alertsEl = null;
+  var lastHtml = '', lastSelectsHtml = '', lastAlertsHtml = '';
+  var state = { resolution: null, busy: false, session: true };
+  var picking = false, message = '', shownPath = '', pendingBranch = '';
   var mirrors = [];
+  var hostNames = {}, hostNamesFor = '';
 
-  function esc(v) { return GB.esc(v == null ? '' : String(v)); }
-  function errText(e) { return (e && e.message) ? e.message : String(e); }
-
-  function folderName(p) {
-    if (!p) return '';
-    var parts = String(p).split(/[\\/]/);
-    for (var i = parts.length - 1; i >= 0; i--) {
-      if (parts[i]) return parts[i];
-    }
-    return String(p);
+  function serverDisplay(resolution) {
+    if (!resolution) return '';
+    var target = resolution.serverTarget || resolution.remote || '';
+    if (!target) return '';
+    var n = hostNames[target];
+    if (n && n.indexOf('gb-') !== 0) return n;
+    if (target.indexOf('gb-') !== 0) return target;
+    return '';
   }
 
-  function normPath(p) { return String(p == null ? '' : p).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase(); }
+  function ensureHostNames(resolution) {
+    var target = resolution && (resolution.serverTarget || resolution.remote);
+    if (!target || hostNamesFor === target) return;
+    hostNamesFor = target;
+    GB.rpc('hosts.list', {}).then(function (res) {
+      hostNames = (res && res.names) || {};
+      lastHtml = '';
+      render();
+    }).catch(function () {});
+  }
+
+
+
 
   function findActive(resolution) {
     if (!resolution) return null;
@@ -37,239 +49,107 @@
     return null;
   }
 
+  function focusedIn(el) {
+    var ae = document.activeElement;
+    return !!(el && ae && ae.tagName && /^(INPUT|SELECT|TEXTAREA)$/.test(ae.tagName) && el.contains(ae));
+  }
+
   function render() {
-    if (!containerEl) return;
-    var resolution = state.resolution || null;
+    var resolution = (state.resolution || null) && state.session !== false ? state.resolution : null;
     var busy = !!state.busy || picking;
     var dis = busy ? ' disabled' : '';
-    var h = '';
-
     var active = findActive(resolution);
     var activePath = '';
     if (resolution) activePath = resolution.activePath || (active && active.path) || '';
     if (!activePath && active) activePath = active.path || '';
-
-    // Head
-    h += '<div class="gb-row">';
-    h += '<select class="gb-select gb-grow gb-btn-sm" data-role="target-project" aria-label="Project" title="Project"' + dis + '>';
-
-    // Build project options
-    var projects = (resolution && resolution.projects) || [];
-    var mirrorLocal = {};
-    for (var mi = 0; mi < mirrors.length; mi++) {
-      if (mirrors[mi] && mirrors[mi].localPath) mirrorLocal[normPath(mirrors[mi].localPath)] = true;
-    }
-
-    var group1 = [];
-    var seen1 = {};
-    function addGroup1(path) {
-      if (!path) return;
-      var key = normPath(path);
-      if (!key || seen1[key] || mirrorLocal[key]) return;
-      seen1[key] = true;
-      group1.push(path);
-    }
-
-    var otherCount = 0;
-    for (var pi = 0; pi < projects.length; pi++) {
-      var pp = projects[pi];
-      if (!pp || !pp.path) continue;
-      if (pp.source === 'worktree') continue;
-      addGroup1(pp.path);
-      otherCount++;
-    }
-
+    var foot = '';
+    foot += '<div class="gb-row gb-wrap">';
+    foot += '<strong class="gb-trunc gb-grow" data-no-i18n title="' + GB.esc(activePath || '') + '">' + GB.esc(activePath ? GB.folderName(activePath) : 'No project') + '</strong>';
+    if (GB.mirrorMenu && GB.mirrorMenu.html) foot += GB.mirrorMenu.html(activePath);
+    foot += '<button class="gb-btn gb-btn-ghost gb-btn-sm gb-btn-icon" data-action="target-refresh" aria-label="Refresh" title="Refresh"' + dis + '>' + GB.icon('refresh') + '</button>';
+    foot += '</div>';
+    if (GB.mirrorMenu && GB.mirrorMenu.detailsHtml) foot += GB.mirrorMenu.detailsHtml(activePath);
     if (activePath) {
-      var activeNorm = normPath(activePath);
-      if (!seen1[activeNorm] && !mirrorLocal[activeNorm]) {
-        if (active && active.path === activePath) addGroup1(activePath);
-        else if (!otherCount) {
-          // active is worktree or unreferenced
-          if (!active || active.source !== 'worktree') addGroup1(activePath);
-        }
-      }
-    }
-    if (active && active.path && active.source === 'worktree' && !mirrorLocal[normPath(active.path)] && !seen1[normPath(active.path)]) {
-      addGroup1(active.path);
-    }
-    if (activePath && !seen1[normPath(activePath)] && !mirrorLocal[normPath(activePath)]) {
-      // ensure active option present
-      if (!(active && active.path === activePath)) addGroup1(activePath);
-    }
-
-    var activeN = normPath(activePath);
-    if (group1.length > 0) {
-      h += '<optgroup label="This PC">';
-      for (var g1 = 0; g1 < group1.length; g1++) {
-        var gp = group1[g1];
-        var gsel = (normPath(gp) === activeN) ? ' selected' : '';
-        h += '<option value="' + esc(gp) + '"' + gsel + '>' + esc(folderName(gp)) + '</option>';
-      }
-      h += '</optgroup>';
-    }
-    if (mirrors.length > 0) {
-      var mirrorOpts = '';
-      var seenM = {};
-      for (var mm = 0; mm < mirrors.length; mm++) {
-        var m2 = mirrors[mm];
-        if (!m2 || !m2.localPath) continue;
-        var mkey = normPath(m2.localPath);
-        if (seenM[mkey]) continue;
-        seenM[mkey] = true;
-        var msel = (mkey === activeN) ? ' selected' : '';
-        var mtext = folderName(m2.remotePath || m2.localPath) + ' · ' + (m2.target || '');
-        mirrorOpts += '<option value="' + esc(m2.localPath) + '"' + msel + '>' + esc(mtext) + '</option>';
-      }
-      if (mirrorOpts) {
-        h += '<optgroup label="Server folders">' + mirrorOpts + '</optgroup>';
-      }
-    }
-    if (h.indexOf('<option') === -1) {
-      h += '<option value="" selected disabled>No project yet</option>';
-    }
-    h += '</select>';
-    h += '<button class="gb-btn gb-btn-ghost gb-btn-sm gb-btn-icon" data-action="target-pick" aria-label="Add local folder…" title="Add local folder…"' + dis + '>' + GB.icon('folder') + '</button>';
-    h += '<button class="gb-btn gb-btn-ghost gb-btn-sm gb-btn-icon" data-action="target-add-server" aria-label="Add server folder…" title="Add server folder…"' + dis + '>' + GB.icon('server') + '</button>';
-    h += '<button class="gb-btn gb-btn-ghost gb-btn-sm gb-btn-icon" data-action="target-refresh" aria-label="Refresh" title="Refresh"' + dis + '>' + GB.icon('refresh') + '</button>';
-    h += '</div>';
-
-    // Active path
-    if (activePath) {
-      h += '<div class="gb-small gb-muted gb-mono gb-trunc" title="' + esc(activePath) + '">' + esc(activePath) + '</div>';
+      foot += '<div class="gb-small gb-muted gb-mono gb-trunc" title="' + GB.esc(activePath) + '">' + GB.esc(activePath) + '</div>';
     } else {
-      h += '<div class="gb-small gb-muted">No folder chosen.</div>';
+      foot += '<div class="gb-small gb-muted">No folder chosen.</div>';
     }
-
     if (active && !active.hasProjectFile) {
-      h += '<div class="gb-hint">This folder has no project.godot.</div>';
+      foot += '<div class="gb-hint">This folder has no project.godot.</div>';
     }
-
-    // Collect worktrees
+    var bits = [];
+    if (resolution && resolution.branch && !((resolution.branches || []).length)) bits.push('<span data-no-i18n>' + GB.esc(resolution.branch) + '</span>');
+    var serverName = serverDisplay(resolution);
+    if (serverName) bits.push('on <span data-no-i18n>' + GB.esc(serverName) + '</span>');
+    if (resolution && resolution.readOnly) bits.push('read-only copy');
+    if (resolution && resolution.dirty > 0) bits.push(GB.esc(resolution.dirty) + ' uncommitted');
+    if (bits.length > 0) {
+      foot += '<div class="gb-small gb-muted" title="Switching keeps uncommitted changes; git refuses if they would be overwritten.">' + bits.join(' · ') + '</div>';
+    }
+    var projects = (resolution && resolution.projects) || [];
     var worktrees = [];
     for (var i = 0; i < projects.length; i++) {
       var p = projects[i];
       if (!p) continue;
       if (p.source === 'worktree') worktrees.push(p);
     }
-
     var branches = (resolution && resolution.branches) || [];
     var serverWorktrees = (resolution && resolution.serverWorktrees) || [];
     var serverTarget = (resolution && resolution.serverTarget) || '';
     var showWorktree = !serverTarget && worktrees.length >= 1;
     var showServer = !!serverTarget && serverWorktrees.length > 0;
-
-    // Selects side by side
-    var selectCount = (branches.length > 0 ? 1 : 0) + (showWorktree ? 1 : 0) + (showServer ? 1 : 0);
-    if (selectCount > 0) {
-      h += selectCount > 1 ? '<div class="gb-grid-2">' : '<div class="gb-stack">';
-      if (branches.length > 0) {
-        h += '<select class="gb-select" data-role="target-branch" aria-label="Branch" title="Branch"' + (busy ? ' disabled' : '') + '>';
-        for (var b = 0; b < branches.length; b++) {
-          var br = branches[b];
-          var bsel = (br === (pendingBranch || resolution.branch)) ? ' selected' : '';
-          h += '<option value="' + esc(br) + '"' + bsel + '>' + esc(br) + '</option>';
-        }
-        h += '</select>';
+    var sel = '';
+    if (branches.length > 0) {
+      sel += '<select class="gb-select" data-role="target-branch" aria-label="Branch" title="Branch"' + (busy ? ' disabled' : '') + '>';
+      for (var b = 0; b < branches.length; b++) {
+        var br = branches[b];
+        var bsel = (br === (pendingBranch || resolution.branch)) ? ' selected' : '';
+        sel += '<option value="' + GB.esc(br) + '"' + bsel + ' data-no-i18n>' + GB.esc(br) + '</option>';
       }
-      if (showWorktree) {
-        h += '<select class="gb-select" data-role="target-worktree" aria-label="Git worktree" title="Git worktree"' + (busy ? ' disabled' : '') + '>';
-        for (var w = 0; w < worktrees.length; w++) {
-          var wp = worktrees[w];
-          var wtext = esc(folderName(wp.path));
-          var sel = (wp.active || wp.path === activePath) ? ' selected' : '';
-          h += '<option value="' + esc(wp.path) + '"' + sel + '>' + wtext + '</option>';
-        }
-        h += '</select>';
-      }
-      if (showServer) {
-        h += '<select class="gb-select" data-role="target-server-worktree" aria-label="Server worktree" title="Server worktree"' + (busy ? ' disabled' : '') + '>';
-        for (var sw = 0; sw < serverWorktrees.length; sw++) {
-          var swp = serverWorktrees[sw];
-          var swtext = esc(folderName(swp.path));
-          var swsel = swp.current ? ' selected' : '';
-          h += '<option value="' + esc(swp.path) + '"' + swsel + '>' + swtext + '</option>';
-        }
-        h += '</select>';
-      }
-      h += '</div>';
+      sel += '</select>';
     }
-
-    // A server branch switch changes the folder everyone works in, so it is confirmed first.
+    if (showWorktree) {
+      sel += '<select class="gb-select" data-role="target-worktree" aria-label="Git worktree" title="Git worktree"' + (busy ? ' disabled' : '') + '>';
+      for (var w = 0; w < worktrees.length; w++) {
+        var wp = worktrees[w];
+        var wtext = GB.esc(GB.folderName(wp.path));
+        var wsel = (wp.active || wp.path === activePath) ? ' selected' : '';
+        sel += '<option value="' + GB.esc(wp.path) + '"' + wsel + ' data-no-i18n>' + wtext + '</option>';
+      }
+      sel += '</select>';
+    }
+    if (showServer) {
+      sel += '<select class="gb-select" data-role="target-server-worktree" aria-label="Server worktree" title="Server worktree"' + (busy ? ' disabled' : '') + '>';
+      for (var sw = 0; sw < serverWorktrees.length; sw++) {
+        var swp = serverWorktrees[sw];
+        var swtext = GB.esc(GB.folderName(swp.path));
+        var swsel = swp.current ? ' selected' : '';
+        sel += '<option value="' + GB.esc(swp.path) + '"' + swsel + ' data-no-i18n>' + swtext + '</option>';
+      }
+      sel += '</select>';
+    }
+    var alerts = '';
     if (pendingBranch) {
-      h += '<div class="gb-hint">Switch the server folder to ' + esc(pendingBranch) + '? Anyone working there is switched too, and uncommitted changes move along.</div>';
-      h += '<div class="gb-row"><button class="gb-btn gb-btn-sm gb-btn-warning" data-action="target-switch-yes"' + dis + '>Switch</button>';
-      h += '<button class="gb-btn gb-btn-sm gb-btn-ghost" data-action="target-switch-no"' + dis + '>Cancel</button></div>';
+      alerts += '<div class="gb-hint">Switch the server folder to ' + GB.esc(pendingBranch) + '? Anyone working there is switched too, and uncommitted changes move along.</div>';
+      alerts += '<div class="gb-row"><button class="gb-btn gb-btn-sm gb-btn-warning" data-action="target-switch-yes"' + dis + '>Switch</button>';
+      alerts += '<button class="gb-btn gb-btn-sm gb-btn-ghost" data-action="target-switch-no"' + dis + '>Cancel</button></div>';
     }
-
-    // Resolution line
-    var bits = [];
-    if (resolution && resolution.branch && !branches.length) bits.push(esc(resolution.branch));
-    if (resolution && resolution.remote) bits.push('on ' + esc(resolution.remote));
-    if (resolution && resolution.readOnly) bits.push('read-only copy');
-    if (resolution && resolution.dirty > 0) bits.push(esc(resolution.dirty) + ' uncommitted');
-    if (bits.length > 0) {
-      h += '<div class="gb-small gb-muted" title="Switching keeps uncommitted changes; git refuses if they would be overwritten.">' + bits.join(' · ') + '</div>';
-    }
-
-    // Other folder details
-    var isOpen = moreOpen;
-    h += '<details class="gb-details" data-role="target-more"' + (isOpen ? ' open' : '') + '>';
-    h += '<summary>Other folder</summary>';
-    h += '<div class="gb-stack">';
-    h += '<div class="gb-row">';
-    h += '<input class="gb-input gb-mono gb-grow" data-role="target-path" aria-label="Project folder" placeholder="or type a folder path" value="' + esc(typedPath) + '"' + (busy ? ' disabled' : '') + '>';
-    h += '<button class="gb-btn gb-btn-sm gb-btn-ghost" data-action="target-use"' + dis + '>Use</button>';
-    h += '</div>';
-    h += '</div>';
-    h += '</details>';
-
-    // Message hint
     if (busy || message) {
-      h += '<div class="gb-hint">' + (busy ? 'Working…' : esc(message)) + '</div>';
+      alerts += '<div class="gb-hint">' + (busy ? 'Working…' : GB.esc(message)) + '</div>';
     }
-
-    if (h === lastHtml) return;
-    lastHtml = h;
-    GB.setHtml(containerEl, h);
-  }
-
-  async function pickFolder() {
-    if (state.busy || picking) return;
-    message = ''; picking = true;
-    render();
-    try {
-      var res = await GB.rpc('game.pickFolder', undefined, 120000);
-      if (res && res.ok) {
-        await GB.actions.selectProject(res.path);
-      } else {
-        showMessage((res && res.message) || 'No folder selected.');
+    if (GB.mirrorMenu && GB.mirrorMenu.html && GB.mirrorMenu.badgeText) {
+      var m = GB.mirrorMenu.activeMirror ? GB.mirrorMenu.activeMirror(activePath) : null;
+      if (m && GB.mirrorMenu.badgeText(m) !== 'In sync') {
+        alerts += '<div class="gb-row gb-wrap">' + GB.mirrorMenu.html(activePath) + '</div>';
+        if (GB.mirrorMenu.detailsHtml) alerts += GB.mirrorMenu.detailsHtml(activePath);
       }
-    } catch (e) {
-      showMessage(errText(e));
-    } finally {
-      picking = false;
-      render();
     }
+    if (containerEl && !focusedIn(containerEl) && foot !== lastHtml) { lastHtml = foot; GB.setHtml(containerEl, foot); }
+    if (selectsEl && !focusedIn(selectsEl) && sel !== lastSelectsHtml) { lastSelectsHtml = sel; GB.setHtml(selectsEl, sel); if (GB.show) GB.show(selectsEl, !!sel); }
+    if (alertsEl && !focusedIn(alertsEl) && alerts !== lastAlertsHtml) { lastAlertsHtml = alerts; GB.setHtml(alertsEl, alerts); }
   }
 
   function showMessage(msg) { message = msg || ''; render(); }
-
-  async function useTyped() {
-    var value = typedPath.trim();
-    if (!value) return;
-    if (state.busy || picking) return;
-    message = ''; picking = true;
-    render();
-    try {
-      await GB.actions.selectProject(value);
-      typedPath = '';
-    } catch (e) {
-      showMessage(errText(e));
-    } finally {
-      picking = false;
-      render();
-    }
-  }
 
   function onClick(e) {
     var btn = e.target && e.target.closest ? e.target.closest('button[data-action]') : null;
@@ -284,18 +164,6 @@
       else render();
       return;
     }
-    if (action === 'target-pick') {
-      pickFolder();
-      return;
-    }
-    if (action === 'target-add-server') {
-      if (GB.mirrorCard && GB.mirrorCard.openAdd) GB.mirrorCard.openAdd();
-      return;
-    }
-    if (action === 'target-use') {
-      useTyped();
-      return;
-    }
     if (action === 'target-refresh') {
       GB.actions.refreshProjects();
       return;
@@ -305,11 +173,8 @@
   function onChange(e) {
     var t = e.target;
     if (!t || !t.getAttribute) return;
+    if (t.blur) t.blur(); // a focused select is never redrawn and would keep the old project's branches
     var role = t.getAttribute('data-role');
-    if (role === 'target-project') {
-      if (t.value) GB.actions.selectProject(t.value);
-      return;
-    }
     if (role === 'target-worktree' || role === 'target-recent') {
       var value = t.value;
       if (value) GB.actions.selectProject(value);
@@ -337,7 +202,7 @@
       await GB.actions.refreshProjects();
       if (GB.actions.refreshProject) await GB.actions.refreshProject();
     } catch (e) {
-      showMessage(errText(e));
+      showMessage(GB.errorText(e));
     } finally {
       picking = false;
       render();
@@ -368,7 +233,7 @@
       }
       await GB.actions.selectProject(localPath);
     } catch (e) {
-      showMessage(errText(e));
+      showMessage(GB.errorText(e));
     } finally {
       picking = false;
       lastHtml = '';
@@ -376,46 +241,31 @@
     }
   }
 
-  function onInput(e) {
-    var t = e.target;
-    if (!t || !t.getAttribute) return;
-    if (t.getAttribute('data-role') === 'target-path') {
-      typedPath = t.value;
-    }
-  }
-
-  function onKeydown(e) {
-    if (e.key !== 'Enter') return;
-    var t = e.target;
-    if (!t || !t.getAttribute) return;
-    if (t.getAttribute('data-role') === 'target-path') {
-      e.preventDefault();
-      useTyped();
-    }
-  }
-
-  function onToggle(e) {
-    var t = e.target;
-    if (!t || !t.getAttribute) return;
-    if (t.getAttribute('data-role') === 'target-more') {
-      moreOpen = !!t.open;
-    }
-  }
-
   function mount(container) {
-    container.className = 'gb-card';
     containerEl = container;
     lastHtml = '';
     container.addEventListener('click', onClick);
     container.addEventListener('change', onChange);
-    container.addEventListener('input', onInput);
-    container.addEventListener('keydown', onKeydown);
-    container.addEventListener('toggle', onToggle, true);
     render();
   }
 
+  function mountHeader(selects, alerts) {
+    if (selectsEl === selects && alertsEl === alerts) return;
+    selectsEl = selects; alertsEl = alerts;
+    lastSelectsHtml = ''; lastAlertsHtml = '';
+    if (selectsEl) { selectsEl.addEventListener('click', onClick); selectsEl.addEventListener('change', onChange); }
+    if (alertsEl) { alertsEl.addEventListener('click', onClick); alertsEl.addEventListener('change', onChange); }
+    render();
+  }
+
+  function hasFocusedInput() {
+    var ae = document.activeElement;
+    return !!(containerEl && ae && ae.tagName === 'INPUT' && containerEl.contains(ae));
+  }
+
   function update(newState) {
-    state = { resolution: newState.resolution, busy: newState.busy };
+    state = { resolution: newState.resolution, busy: newState.busy, session: newState.session !== false };
+    ensureHostNames(newState.resolution);
     var next = (newState.resolution && newState.resolution.activePath) || '';
     if (next !== shownPath) { shownPath = next; message = ''; pendingBranch = ''; }
     render();
@@ -423,9 +273,10 @@
 
   function setMirrors(list) {
     mirrors = Array.isArray(list) ? list.slice() : [];
-    lastHtml = '';
+    if (GB.mirrorMenu && GB.mirrorMenu.setMirrors) GB.mirrorMenu.setMirrors(mirrors);
+    lastHtml = ''; lastAlertsHtml = '';
     render();
   }
 
-  GB.targetCard = { mount: mount, update: update, setMirrors: setMirrors };
+  GB.targetCard = { mount: mount, mountHeader: mountHeader, update: update, setMirrors: setMirrors };
 })();

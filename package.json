@@ -1,6 +1,6 @@
 {
-  "name": "godot-builder",
-  "version": "0.2.0",
+  "name": "orca-godot-unity-manager",
+  "version": "0.3.0",
   "private": true,
   "license": "MIT",
   "scripts": {

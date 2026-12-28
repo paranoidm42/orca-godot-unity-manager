@@ -324,3 +324,33 @@ test('undoFreshRun puts the selected files back', async (t) => {
   assert.equal(readFileSync(join(userDir, 'save1.cfg'), 'utf8'), 'save one')
   assert.equal(readFileSync(join(userDir, 'settings.cfg'), 'utf8'), 'settings one')
 })
+
+test('undoFreshRun with an explicit root restores that project, not the active one', async (t) => {
+  const { root, userDir } = makeSaveProject(t)
+  const { ops } = makeOps(root)
+
+  const prepared = await ops.freshRunPrepare(['save1.cfg'], true)
+  assert.equal(prepared.ok, true)
+  assert.equal(existsSync(join(userDir, 'save1.cfg')), false)
+  const safetyId = prepared.safetyId as string
+  assert.ok(safetyId !== undefined && safetyId !== '')
+
+  const otherRoot = tempDir('save-ops-other-root-')
+  writeFileSync(join(otherRoot, 'project.godot'), projectGodot('Example Game'), 'utf8')
+  const otherOps = createSaveOps({
+    activeRoot: async () => otherRoot,
+    blocker: async () => '',
+    now: () => 1700000001000,
+  })
+
+  const wrong = await otherOps.undoFreshRun(safetyId)
+  assert.equal(wrong.ok, false)
+  assert.equal(existsSync(join(userDir, 'save1.cfg')), false)
+
+  const result = await otherOps.undoFreshRun(safetyId, root)
+
+  assert.equal(result.ok, true)
+  assert.equal(result.save!.projectRoot, root)
+  assert.equal(readFileSync(join(userDir, 'save1.cfg'), 'utf8'), 'save one')
+  assert.equal(readFileSync(join(userDir, 'settings.cfg'), 'utf8'), 'settings one')
+})

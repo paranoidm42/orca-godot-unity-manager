@@ -1,0 +1,7 @@
+{
+  "name": "com.orcaplugins.unitybuilder",
+  "version": "0.1.0",
+  "displayName": "Unity Builder (Orca) build helper",
+  "description": "Editor-only build entry point used by the Unity Builder Orca plugin. Safe to remove from Unity Builder's Settings.",
+  "unity": "2021.3"
+}

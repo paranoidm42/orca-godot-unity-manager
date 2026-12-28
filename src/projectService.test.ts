@@ -16,8 +16,11 @@ import {
   ensureBackupRoot,
   inspectSaves,
   loadProjectConfig,
+  projectOverrideKey,
   readOverride,
   saveProjectOverride,
+  saveProjectOverrideToStorage,
+  ONE_WAY_SAVE_MESSAGE,
   snapshotCtxFor,
 } from './projectService'
 import { BACKUP_DIR_NAME, createSnapshot } from './saveSnapshotManager'
@@ -355,4 +358,40 @@ test('ensureBackupRoot creates the backup folder and gitignore', (t) => {
   assert.equal(existsSync(backupRoot), true)
   assert.equal(existsSync(gitignorePath), true)
   assert.equal(readFileSync(gitignorePath, 'utf8').trim(), '*')
+})
+
+test('one-way: saveProjectOverrideToStorage keeps overrides in storage, survives file overwrite, message says saved on this computer', async (t) => {
+  const { root } = makeProject(t)
+  const store = new Map<string, unknown>()
+  const storage = { get: async (k: string) => store.get(k), set: async (k: string, v: unknown) => { store.set(k, v) } }
+  // stale file override from server
+  writeFileSync(join(root, OVERRIDE_FILE_NAME), JSON.stringify({ version: 1, project: { appName: 'Server Name' } }), 'utf8')
+  const saved = await saveProjectOverrideToStorage(root, { appName: 'Local Name' }, storage)
+  assert.equal(saved.ok, true)
+  assert.equal(saved.message, ONE_WAY_SAVE_MESSAGE)
+  assert.equal(saved.message, 'Saved on this computer (this folder is a read-only copy).')
+  assert.equal(store.has(projectOverrideKey(root)), true)
+  // sync overwrites/deletes the file
+  rmSync(join(root, OVERRIDE_FILE_NAME))
+  const config = loadProjectConfig(root, {}, store.get(projectOverrideKey(root)))
+  assert.equal(config.values.appName, 'Local Name')
+  assert.equal(config.sources.appName, 'override')
+})
+
+test('one-way: stored override wins over file override (read first)', async (t) => {
+  const { root } = makeProject(t)
+  const store = new Map<string, unknown>()
+  const storage = { get: async (k: string) => store.get(k), set: async (k: string, v: unknown) => { store.set(k, v) } }
+  await saveProjectOverrideToStorage(root, { appName: 'Stored' }, storage)
+  writeFileSync(join(root, OVERRIDE_FILE_NAME), JSON.stringify({ version: 1, project: { appName: 'File', webPreset: 'FileWeb' } }), 'utf8')
+  const config = loadProjectConfig(root, {}, store.get(projectOverrideKey(root)))
+  assert.equal(config.values.appName, 'Stored')
+  assert.equal(config.values.webPreset, 'FileWeb')
+})
+
+test('two-way/local: saveProjectOverride writes file, load without stored uses file', (t) => {
+  const { root } = makeProject(t)
+  assert.equal(saveProjectOverride(root, { appName: 'File Name' }).ok, true)
+  assert.equal(existsSync(join(root, OVERRIDE_FILE_NAME)), true)
+  assert.equal(loadProjectConfig(root, {}).values.appName, 'File Name')
 })

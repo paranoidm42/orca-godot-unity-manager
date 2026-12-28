@@ -2,12 +2,26 @@ import { existsSync, readFileSync, readdirSync, statSync, createReadStream, prom
 import { createServer, type Server } from 'node:http'
 import { homedir } from 'node:os'
 import { extname, join, resolve, sep } from 'node:path'
+import { createBrotliDecompress, createGunzip } from 'node:zlib'
 import { parseExportPresets, presetNames } from './exportPresetParser'
 import type { WebFileInfo } from './protocol'
 
 export const WEB_FILES = ['index.html', 'index.js', 'index.wasm', 'index.pck']
 
-let current: { server: Server; port: number; dir: string } | null = null
+let current: { server: Server; port: number; dir: string; isolate: boolean } | null = null
+
+export function acceptsEncoding(header: string | string[] | undefined, token: 'br' | 'gzip'): boolean {
+  if (!header) return false
+  const value = Array.isArray(header) ? header.join(',') : header
+  return value.split(',').some((part) => part.trim().split(';')[0].trim().toLowerCase() === token)
+}
+
+export function encodingOf(path: string): { encoding: 'br' | 'gzip' | ''; inner: string } {
+  const lower = path.toLowerCase()
+  if (lower.endsWith('.br')) return { encoding: 'br', inner: path.slice(0, -3) }
+  if (lower.endsWith('.gz')) return { encoding: 'gzip', inner: path.slice(0, -3) }
+  return { encoding: '', inner: path }
+}
 
 export function parseExportPresetNames(text: string): string[] {
   return presetNames(parseExportPresets(text))
@@ -60,7 +74,10 @@ export function contentType(path: string): string {
     case '.js': return 'text/javascript; charset=utf-8'
     case '.mjs': return 'text/javascript; charset=utf-8'
     case '.wasm': return 'application/wasm'
-    case '.pck': return 'application/octet-stream'
+    case '.pck':
+    case '.data':
+    case '.unityweb': return 'application/octet-stream'
+    case '.txt': return 'text/plain; charset=utf-8'
     case '.json': return 'application/json'
     case '.png': return 'image/png'
     case '.svg': return 'image/svg+xml'
@@ -96,7 +113,8 @@ const FRAME_HTML = '<!doctype html><meta charset="utf-8"><title>Game</title>' +
 export function startStaticServer(
   dir: string,
   preferredPort = 8060,
-  attempts = 20
+  attempts = 20,
+  isolate = true
 ): Promise<{ server: Server; port: number }> {
   const handler = async (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => {
     const errHeaders = { 'Cache-Control': 'no-store', 'Content-Type': 'text/plain; charset=utf-8' }
@@ -130,20 +148,42 @@ export function startStaticServer(
       res.end('Not found')
       return
     }
-    res.writeHead(200, {
-      'Content-Type': contentType(path),
-      'Content-Length': String(st.size),
-      'Cross-Origin-Opener-Policy': 'same-origin',
-      'Cross-Origin-Embedder-Policy': 'require-corp',
-      'Cross-Origin-Resource-Policy': 'same-origin',
+    const info = encodingOf(path)
+    const headers: Record<string, string> = {
+      'Content-Type': contentType(info.inner),
       'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff'
-    })
+    }
+    if (isolate) {
+      headers['Cross-Origin-Opener-Policy'] = 'same-origin'
+      headers['Cross-Origin-Embedder-Policy'] = 'require-corp'
+      headers['Cross-Origin-Resource-Policy'] = 'same-origin'
+    }
+    let serveEncoded = false
+    if (info.encoding) {
+      headers.Vary = 'Accept-Encoding'
+      if (acceptsEncoding(req.headers['accept-encoding'], info.encoding)) {
+        headers['Content-Encoding'] = info.encoding
+        headers['Content-Length'] = String(st.size)
+        serveEncoded = true
+      }
+    } else {
+      headers['Content-Length'] = String(st.size)
+    }
+    res.writeHead(200, headers)
     if (req.method === 'HEAD') {
       res.end()
       return
     }
     const stream = createReadStream(path)
+    if (info.encoding && !serveEncoded) {
+      const decompressor = info.encoding === 'br' ? createBrotliDecompress() : createGunzip()
+      const onError = () => res.destroy()
+      stream.on('error', onError)
+      decompressor.on('error', onError)
+      stream.pipe(decompressor).pipe(res)
+      return
+    }
     stream.on('error', () => res.destroy())
     stream.pipe(res)
   }
@@ -177,13 +217,14 @@ export function startStaticServer(
 
 export async function serveWeb(
   dir: string,
-  preferredPort = 8060
+  preferredPort = 8060,
+  isolate = true
 ): Promise<{ port: number; url: string }> {
   const key = resolve(dir)
-  if (current && current.dir === key) return { port: current.port, url: webServerUrl() }
+  if (current && current.dir === key && current.isolate === isolate) return { port: current.port, url: webServerUrl() }
   if (current) await stopWeb()
-  const { server, port } = await startStaticServer(dir, preferredPort)
-  current = { server, port, dir: key }
+  const { server, port } = await startStaticServer(dir, preferredPort, 20, isolate)
+  current = { server, port, dir: key, isolate }
   return { port, url: webServerUrl() }
 }
 

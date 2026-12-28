@@ -6,6 +6,7 @@ import path from 'node:path';
 import { windowsProjectCheck } from './mirrorWindows.ts';
 import { installWindowsAgent } from './mirrorAgent.ts';
 import { SSH_TARGET_RE } from './validate.ts';
+import { detectEngines, type EngineId } from './engines/engine';
 
 export type ExecResult = { code: number; stdout: string; stderr: string };
 export type Exec = (file: string, args: string[], env: NodeJS.ProcessEnv, timeoutMs: number, detachedOutput?: boolean) => Promise<ExecResult>;
@@ -16,6 +17,12 @@ const CAP = 1024 * 1024;
 const NAME_RE = /^gb-[a-z0-9-]+$/;
 
 export const DEFAULT_IGNORES = ['.godot/', '.game-ops-backups/', '/build/', '/android/build/'];
+export const UNITY_IGNORES = ['Library/', 'Temp/', 'Logs/', 'obj/', 'UserSettings/'];
+export const withUnityIgnores = (patterns: string[]): string[] => {
+  const out = [...patterns];
+  for (const p of UNITY_IGNORES) if (!out.includes(p)) out.push(p);
+  return out;
+};
 
 export const defaultExec: Exec = (file, args, env, timeoutMs, detachedOutput) => {
   return new Promise((resolve) => {
@@ -222,7 +229,7 @@ export function createMirrors(deps: {
     let ready = false;
     if (localPath) {
       try {
-        ready = existsSync(path.join(localPath, 'project.godot'));
+        ready = detectEngines(localPath).length > 0;
       } catch {}
     }
     return {
@@ -266,7 +273,7 @@ export function createMirrors(deps: {
     const out: string[] = [];
     for (const p of raw) {
       if (typeof p !== 'string') continue;
-      if (DEFAULT_IGNORES.includes(p)) continue;
+      if (DEFAULT_IGNORES.includes(p) || UNITY_IGNORES.includes(p)) continue;
       out.push(p);
     }
     return out;
@@ -296,6 +303,120 @@ export function createMirrors(deps: {
       args.push(`${opts.target}:${opts.remotePath}`, opts.localPath);
     }
     return args;
+  };
+
+  const normalizeRemotePath = (input?: string): { ok: true; remotePath: string } | { ok: false; message: string } => {
+    let remotePath = (input ?? '').trim();
+    if (/^([A-Za-z]:|~)\\/.test(remotePath)) remotePath = remotePath.replace(/\\/g, '/');
+    remotePath = remotePath.replace(/\/+$/, '');
+    if (!/^(~\/|\/|[A-Za-z]:\/)/.test(remotePath)) {
+      return { ok: false, message: 'Remote path must start with ~/, / or a drive like C:\\' };
+    }
+    if (/[\u0000-\u001f\u007f]/.test(remotePath)) {
+      return { ok: false, message: 'Remote path contains control characters' };
+    }
+    if (remotePath === '~' || remotePath === '/') {
+      return { ok: false, message: 'Remote path must be a folder inside the home directory or root' };
+    }
+    return { ok: true, remotePath };
+  };
+
+  const windowsUnityCheck = (remotePath: string): string => {
+    const quotedPath = "'" + remotePath.replace(/['\u2018\u2019\u201A\u201B]/g, (c) => c + c) + "'";
+    const script =
+      "$p=" + quotedPath + "; if ($p.StartsWith('~/')) { $p = Join-Path $env:USERPROFILE $p.Substring(2) }; if ((Test-Path -LiteralPath (Join-Path (Join-Path $p 'ProjectSettings') 'ProjectVersion.txt')) -and (Test-Path -LiteralPath (Join-Path $p 'Assets'))) { exit 0 } else { exit 1 }";
+    const encoded = Buffer.from(script, 'utf16le').toString('base64');
+    return 'powershell -NoProfile -NonInteractive -EncodedCommand ' + encoded;
+  };
+
+  const checkRemoteProject = async (target: string, remotePath: string): Promise<{ ok: true; isWindows: boolean; engine: EngineId } | { ok: false; message: string }> => {
+    const remote = (command: string) =>
+      exec(sshExe(), ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', target, command], callEnv, 30000);
+    const q = quoteRemote(remotePath);
+    // A Windows server has no `test`, so the same questions follow in PowerShell. 255 means SSH itself failed.
+    const checks: { command: string; isWindows: boolean; engine: EngineId }[] = [
+      { command: `test -f ${q}/project.godot`, isWindows: false, engine: 'godot' },
+      { command: `test -f ${q}/ProjectSettings/ProjectVersion.txt && test -d ${q}/Assets`, isWindows: false, engine: 'unity' },
+      { command: windowsProjectCheck(remotePath), isWindows: true, engine: 'godot' },
+      { command: windowsUnityCheck(remotePath), isWindows: true, engine: 'unity' },
+    ];
+    let answeredNo = false;
+    let detail = '';
+    for (const { command, isWindows, engine } of checks) {
+      const res = await remote(command);
+      if (res.code === 0) return { ok: true, isWindows, engine };
+      if (res.code === 1) answeredNo = true;
+      detail ||= lastNonEmptyLine(res.stderr);
+      if (res.code === 255 || res.code === -1) { answeredNo = false; break; }
+    }
+    if (answeredNo) return { ok: false, message: `No project.godot or Unity project (ProjectSettings/ProjectVersion.txt with Assets/) in ${remotePath} on ${target}` };
+    return { ok: false, message: `SSH to ${target} failed: ${detail || 'unknown error'}` };
+  };
+
+  const deriveName = (target: string, remotePath: string, localPath: string, patterns: string[], avoid?: string): string => {
+    const baseName = path.basename(remotePath);
+    let slug = baseName.toLowerCase().replace(/[^a-z0-9]/g, '-').replace(/^-+|-+$/g, '');
+    if (slug.length > 30) slug = slug.slice(0, 30);
+    if (!slug) slug = 'project';
+    const hashInput = patterns.length
+      ? `${target}\n${remotePath}\n${localPath}\n${patterns.join('\n')}`
+      : `${target}\n${remotePath}\n${localPath}`;
+    const hex = createHash('sha256').update(hashInput).digest('hex').slice(0, 6);
+    let name = `gb-${slug}-${hex}`;
+    if (name === avoid) name = `gb-${slug}-${hex.slice(0, 5)}0`;
+    return name;
+  };
+
+  const findCurrent = async (name: string): Promise<{ ok: true; current: MirrorInfo } | { ok: false; message: string }> => {
+    const sessions = await listSessions();
+    if (!sessions.ok) return { ok: false, message: sessions.message || 'Could not read mirrors' };
+    const current = sessions.mirrors.find((m) => m.name === name);
+    if (!current) return { ok: false, message: 'Mirror not found' };
+    return { ok: true, current };
+  };
+
+  const replaceSession = async (opts: {
+    current: MirrorInfo;
+    newName: string;
+    remotePath: string;
+    patterns: string[];
+    successMessage: string;
+  }): Promise<MirrorResult> => {
+    const mg = resolveMutagen();
+    if (!mg) return { ok: false, message: installHint };
+    const mode = opts.current.oneWay ? 'one-way' : 'two-way';
+    const createRes = await exec(
+      mg,
+      buildCreateArgs({
+        name: opts.newName,
+        target: opts.current.target,
+        remotePath: opts.remotePath,
+        localPath: opts.current.localPath,
+        mode,
+        patterns: opts.patterns,
+        paused: true,
+      }),
+      callEnv,
+      300000,
+    );
+    if (createRes.code !== 0) {
+      const detail = lastNonEmptyLine(createRes.stderr) || lastNonEmptyLine(createRes.stdout) || 'Sync create failed';
+      return { ok: false, message: detail };
+    }
+    const termRes = await exec(mg, ['sync', 'terminate', opts.current.name], callEnv, 60000);
+    if (termRes.code !== 0) {
+      await exec(mg, ['sync', 'terminate', opts.newName], callEnv, 60000);
+      const detail = lastNonEmptyLine(termRes.stderr) || lastNonEmptyLine(termRes.stdout) || 'Could not remove the old mirror';
+      return { ok: false, message: detail };
+    }
+    if (!opts.current.paused) {
+      const resumeRes = await exec(mg, ['sync', 'resume', opts.newName], callEnv, 60000);
+      if (resumeRes.code !== 0) {
+        const detail = lastNonEmptyLine(resumeRes.stderr) || lastNonEmptyLine(resumeRes.stdout) || 'Could not resume the new mirror';
+        return { ok: false, message: detail };
+      }
+    }
+    return { ok: true, message: opts.successMessage };
   };
 
   const listSessions = async (): Promise<{ mirrors: MirrorInfo[]; message: string; ok: boolean }> => {
@@ -345,24 +466,14 @@ export function createMirrors(deps: {
     if (!parsedExcludes.ok) {
       return { ok: false, message: parsedExcludes.message, localPath: null };
     }
-    const patterns = parsedExcludes.patterns;
+    let patterns = parsedExcludes.patterns;
     const target = (input.target ?? '').trim();
     if (!SSH_TARGET_RE.test(target)) {
       return { ok: false, message: 'Invalid target', localPath: null };
     }
-    let remotePath = (input.remotePath ?? '').trim();
-    // Windows servers: accept C:\dir and ~\dir as pasted.
-    if (/^([A-Za-z]:|~)\\/.test(remotePath)) remotePath = remotePath.replace(/\\/g, '/');
-    remotePath = remotePath.replace(/\/+$/, '');
-    if (!/^(~\/|\/|[A-Za-z]:\/)/.test(remotePath)) {
-      return { ok: false, message: 'Remote path must start with ~/, / or a drive like C:\\', localPath: null };
-    }
-    if (/[\u0000-\u001f\u007f]/.test(remotePath)) {
-      return { ok: false, message: 'Remote path contains control characters', localPath: null };
-    }
-    if (remotePath === '~' || remotePath === '/') {
-      return { ok: false, message: 'Remote path must be a folder inside the home directory or root', localPath: null };
-    }
+    const normalized = normalizeRemotePath(input.remotePath);
+    if (!normalized.ok) return { ok: false, message: normalized.message, localPath: null };
+    const remotePath = normalized.remotePath;
     let localPath: string;
     if (input.localPath && input.localPath.trim()) {
       localPath = input.localPath.trim();
@@ -390,24 +501,10 @@ export function createMirrors(deps: {
 
     await ensureDaemon();
 
-    const quotedPath = quoteRemote(remotePath);
-    const cmd = `test -f ${quotedPath}/project.godot`;
-    const remote = (command: string) =>
-      exec(sshExe(), ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', target, command], callEnv, 30000);
-    let isWindows = false;
-    let sshRes = await remote(cmd);
-    // A Windows server has no `test`: ask again in PowerShell. 255 means SSH itself failed.
-    if (sshRes.code !== 0 && sshRes.code !== 255) {
-      const windows = await remote(windowsProjectCheck(remotePath));
-      if (windows.code === 0 || windows.code === 1) { sshRes = windows; isWindows = true; }
-    }
-    if (sshRes.code === 1) {
-      return { ok: false, message: `No project.godot in ${remotePath} on ${target}`, localPath: null };
-    }
-    if (sshRes.code !== 0) {
-      const detail = lastNonEmptyLine(sshRes.stderr) || 'unknown error';
-      return { ok: false, message: `SSH to ${target} failed: ${detail}`, localPath: null };
-    }
+    const checked = await checkRemoteProject(target, remotePath);
+    if (!checked.ok) return { ok: false, message: checked.message, localPath: null };
+    const isWindows = checked.isWindows;
+    if (checked.engine === 'unity') patterns = withUnityIgnores(patterns);
 
     const existing = await listSessions();
     const norm = (p: string): string => {
@@ -511,6 +608,7 @@ export function createMirrors(deps: {
     if (!current) {
       return { ok: false, message: 'Mirror not found' };
     }
+    const effectivePatterns = detectEngines(current.localPath).includes('unity') ? withUnityIgnores(patterns) : patterns;
     const same =
       current.excludes.length === patterns.length &&
       current.excludes.every((p, i) => p === patterns[i]);
@@ -541,7 +639,7 @@ export function createMirrors(deps: {
         remotePath: current.remotePath,
         localPath: current.localPath,
         mode,
-        patterns,
+        patterns: effectivePatterns,
         paused: true,
       }),
       callEnv,
@@ -567,10 +665,50 @@ export function createMirrors(deps: {
     return { ok: true, message: 'Excludes saved. Files already copied here are not deleted.' };
   };
 
+  const retarget = async (input: { name: string; remotePath: string }): Promise<MirrorResult> => {
+    const name = (input.name ?? '').trim();
+    if (!NAME_RE.test(name)) return { ok: false, message: 'Invalid mirror name' };
+    const normalized = normalizeRemotePath(input.remotePath);
+    if (!normalized.ok) return { ok: false, message: normalized.message };
+    const remotePath = normalized.remotePath;
+    const mg = resolveMutagen();
+    if (!mg) return { ok: false, message: installHint };
+    await ensureDaemon();
+    const found = await findCurrent(name);
+    if (!found.ok) return { ok: false, message: found.message };
+    const current = found.current;
+    if (!current.oneWay) {
+      return { ok: false, message: 'Two-way mirrors cannot be retargeted; add it as a new remote project.' };
+    }
+    if (remotePath === current.remotePath) {
+      return { ok: true, message: 'Nothing changed.' };
+    }
+    const checked = await checkRemoteProject(current.target, remotePath);
+    if (!checked.ok) return { ok: false, message: checked.message };
+    const localEngines = detectEngines(current.localPath);
+    if (localEngines.length > 0 && !localEngines.includes(checked.engine)) {
+      return { ok: false, message: `Remote project is ${checked.engine} but the local folder is a ${localEngines[0]} project; refusing to retarget to a different engine.` };
+    }
+    if (checked.isWindows) {
+      const agent = await installWindowsAgent({ exec, env: callEnv, mutagen: mg, ssh: sshExe(), target: current.target, platform });
+      if (!agent.ok) return { ok: false, message: agent.message };
+    }
+    const retargetPatterns = checked.engine === 'unity' ? withUnityIgnores(current.excludes) : current.excludes;
+    const newName = deriveName(current.target, remotePath, current.localPath, retargetPatterns, name);
+    return replaceSession({
+      current,
+      newName,
+      remotePath,
+      patterns: retargetPatterns,
+      successMessage: `Now mirroring ${current.target}:${remotePath}. The local copy is being made identical to that folder; local files that are not there are deleted.`,
+    });
+  };
+
+  const sync = async (name: string): Promise<MirrorResult> => runSyncCommand('flush', name, 'Sync flushed');
   const pause = async (name: string): Promise<MirrorResult> => runSyncCommand('pause', name, 'Sync paused');
   const resume = async (name: string): Promise<MirrorResult> => runSyncCommand('resume', name, 'Sync resumed');
   const remove = async (name: string): Promise<MirrorResult> =>
     runSyncCommand('terminate', name, 'Sync removed. The local folder was kept.');
 
-  return { list, add, pause, resume, remove, exclude };
+  return { list, add, pause, resume, remove, exclude, sync, retarget };
 }

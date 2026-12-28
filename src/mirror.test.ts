@@ -139,7 +139,7 @@ test('add reports missing project.godot', async () => {
     assert.equal(r.ok, false);
     assert.match(r.message, /No project\.godot/);
     assert.equal(calls.some((c) => c[0] === '/x/mutagen' && c[1][0] === 'sync' && c[1][1] === 'create'), false);
-    assert.equal(calls.filter((c) => c[0] === 'ssh').length, 2);
+    assert.equal(calls.filter((c) => c[0] === 'ssh').length, 4);
   } finally {
     cleanup();
   }
@@ -188,7 +188,7 @@ test('add windows server installs missing agent then syncs', async () => {
     const { exec, calls } = fakeExec((file, args) => {
       if (file === 'ssh') {
         sshCalls++;
-        if (sshCalls === 1) return { code: 1 };
+        if (sshCalls <= 2) return { code: 1 };
         if (args[args.length - 1].startsWith('powershell -NoProfile -NonInteractive -EncodedCommand ')) {
           return { code: 0, stdout: 'gb-missing' };
         }
@@ -299,6 +299,138 @@ test('remove validates name and calls terminate', async () => {
     const term = calls.find((c) => c[0] === '/x/mutagen' && c[1][0] === 'sync' && c[1][1] === 'terminate');
     assert.ok(term);
     assert.equal(term![1][2], 'gb-demo-abc123');
+  } finally {
+    cleanup();
+  }
+});
+
+const oneWaySession = (local: string, paused = false) => JSON.stringify([{
+  name: 'gb-demo-abc123', status: 'watching', paused,
+  alpha: { user: 'user', host: 'host', path: '~/games/demo', connected: true },
+  beta: { path: local, connected: true },
+  ignore: { paths: ['.godot/', 'tmp/'] },
+}]);
+
+function retargetExec(local: string, opts: { sshCode?: number; termFail?: boolean; paused?: boolean } = {}) {
+  return fakeExec((file, args) => {
+    if (file === 'ssh') return { code: opts.sshCode ?? 0 };
+    if (args[0] === 'sync' && args[1] === 'list') return { code: 0, stdout: oneWaySession(local, opts.paused) };
+    if (args[0] === 'sync' && args[1] === 'terminate' && args[2] === 'gb-demo-abc123' && opts.termFail) return { code: 1, stderr: 'term failed' };
+    return { code: 0 };
+  });
+}
+
+test('sync calls flush and validates name', async () => {
+  const { home, cleanup } = makeHome();
+  try {
+    const { exec, calls } = fakeExec(() => ({ code: 0 }));
+    const m = createMirrors(baseDeps(exec, home));
+    assert.equal((await m.sync('../etc')).ok, false);
+    assert.equal(calls.length, 0);
+    assert.equal((await m.sync('gb-demo-abc123')).ok, true);
+    const flush = calls.find((c) => c[1][0] === 'sync' && c[1][1] === 'flush');
+    assert.ok(flush);
+    assert.equal(flush![1][2], 'gb-demo-abc123');
+  } finally { cleanup(); }
+});
+
+test('retarget one-way recreates paused, terminates old, resumes', async () => {
+  const { home, cleanup } = makeHome();
+  try {
+    const local = path.join(home, 'GodotMirrors', 'demo');
+    const { exec, calls } = retargetExec(local);
+    const m = createMirrors(baseDeps(exec, home));
+    const r = await m.retarget({ name: 'gb-demo-abc123', remotePath: '~/games/other' });
+    assert.equal(r.ok, true);
+    const create = calls.find((c) => c[1][1] === 'create');
+    assert.ok(create);
+    assert.ok(create![1].includes('--paused'));
+    assert.ok(create![1].includes('one-way-replica'));
+    assert.ok(create![1].includes('tmp/'));
+    assert.ok(create![1].includes('user@host:~/games/other'));
+    assert.ok(create![1].includes(local));
+    const idx = (verb: string, name?: string) => calls.findIndex((c) => c[1][0] === 'sync' && c[1][1] === verb && (!name || c[1].includes(name)));
+    assert.ok(idx('create') < idx('terminate', 'gb-demo-abc123'));
+    assert.ok(idx('terminate', 'gb-demo-abc123') < idx('resume'));
+    const ssh = calls.find((c) => c[0] === 'ssh');
+    assert.ok(ssh![1][ssh![1].length - 1].includes('games/other'));
+  } finally { cleanup(); }
+});
+
+test('retarget refuses two-way, same path, bad path and missing project', async () => {
+  const { home, cleanup } = makeHome();
+  try {
+    const local = path.join(home, 'GodotMirrors', 'demo');
+    // two-way session (server is beta)
+    const twoWay = JSON.stringify([{ name: 'gb-demo-abc123', alpha: { path: local }, beta: { user: 'user', host: 'host', path: '~/games/demo' } }]);
+    const f1 = fakeExec((file, args) => {
+      if (args[1] === 'list') return { code: 0, stdout: twoWay };
+      return { code: 0 };
+    });
+    const m1 = createMirrors(baseDeps(f1.exec, home));
+    const r1 = await m1.retarget({ name: 'gb-demo-abc123', remotePath: '~/games/other' });
+    assert.equal(r1.ok, false);
+    assert.match(r1.message, /add it as a new remote project/);
+    assert.equal(f1.calls.some((c) => c[1][1] === 'create'), false);
+
+    const { exec } = retargetExec(local);
+    const m = createMirrors(baseDeps(exec, home));
+    assert.equal((await m.retarget({ name: 'gb-demo-abc123', remotePath: '~/games/demo' })).ok, true);
+    const same = await m.retarget({ name: 'gb-demo-abc123', remotePath: '~/games/demo' });
+    assert.equal(same.message, 'Nothing changed.');
+    assert.equal((await m.retarget({ name: 'gb-demo-abc123', remotePath: 'games/other' })).ok, false);
+
+    const f2 = retargetExec(local, { sshCode: 1 });
+    const m2 = createMirrors(baseDeps(f2.exec, home));
+    const r2 = await m2.retarget({ name: 'gb-demo-abc123', remotePath: '~/games/other' });
+    assert.equal(r2.ok, false);
+    assert.match(r2.message, /No project\.godot/);
+    assert.equal(f2.calls.some((c) => c[1][1] === 'create'), false);
+  } finally { cleanup(); }
+});
+
+test('retarget rolls back new session when terminate fails; no resume when paused', async () => {
+  const { home, cleanup } = makeHome();
+  try {
+    const local = path.join(home, 'GodotMirrors', 'demo');
+    const f = retargetExec(local, { termFail: true });
+    const m = createMirrors(baseDeps(f.exec, home));
+    const r = await m.retarget({ name: 'gb-demo-abc123', remotePath: '~/games/other' });
+    assert.equal(r.ok, false);
+    const terms = f.calls.filter((c) => c[1][1] === 'terminate');
+    assert.equal(terms.length, 2); // old failed, new rolled back
+    assert.equal(f.calls.some((c) => c[1][1] === 'resume'), false);
+
+    const f2 = retargetExec(local, { paused: true });
+    const m2 = createMirrors(baseDeps(f2.exec, home));
+    assert.equal((await m2.retarget({ name: 'gb-demo-abc123', remotePath: '~/games/other' })).ok, true);
+    assert.equal(f2.calls.some((c) => c[1][1] === 'resume'), false);
+  } finally { cleanup(); }
+});
+
+test('add accepts a Unity project and never syncs its generated folders', async () => {
+  const { home, cleanup } = makeHome();
+  try {
+    const { exec, calls } = fakeExec((file, args) => {
+      if (file === 'ssh') return { code: args[args.length - 1].includes('ProjectVersion.txt') ? 0 : 1 };
+      return { code: 0 };
+    });
+    const r = await createMirrors(baseDeps(exec, home)).add({ target: 'user@host', remotePath: '~/games/snow', localPath: path.join(home, 'snow'), mode: 'one-way' });
+    assert.equal(r.ok, true, r.message);
+    const create = calls.find((c) => c[1][0] === 'sync' && c[1][1] === 'create')![1].join(' ');
+    for (const folder of ['Library/', 'Temp/', 'Logs/', 'obj/', 'UserSettings/']) assert.ok(create.includes(folder), folder);
+  } finally {
+    cleanup();
+  }
+});
+
+test('a failed SSH login is reported as such, not as a missing project', async () => {
+  const { home, cleanup } = makeHome();
+  try {
+    const { exec, calls } = fakeExec((file) => (file === 'ssh' ? { code: 255, stderr: 'Permission denied (publickey).' } : { code: 0 }));
+    const r = await createMirrors(baseDeps(exec, home)).add({ target: 'user@host', remotePath: '~/games/snow', localPath: path.join(home, 'snow'), mode: 'one-way' });
+    assert.match(r.message, /SSH to user@host failed: Permission denied/);
+    assert.equal(calls.filter((c) => c[0] === 'ssh').length, 1);
   } finally {
     cleanup();
   }

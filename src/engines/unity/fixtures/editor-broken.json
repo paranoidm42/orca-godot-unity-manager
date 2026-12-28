@@ -1,0 +1,33 @@
+{
+  "success": false,
+  "command": "recompile",
+  "data": {
+    "status": "completed",
+    "compiling": false,
+    "failed": true,
+    "compilationFailed": true,
+    "errors": [
+      {
+        "type": "compile-error",
+        "raw": "Assets\\Broken.cs(1,31): error CS1525: Invalid expression term ';'",
+        "file": "Assets\\Broken.cs",
+        "line": 1,
+        "column": 31,
+        "code": "CS1525",
+        "message": "Invalid expression term ';'"
+      }
+    ],
+    "warnings": [],
+    "summary": {
+      "errors": 1,
+      "warnings": 0
+    }
+  },
+  "errors": [
+    {
+      "code": "CS1525",
+      "message": "Invalid expression term ';'"
+    }
+  ],
+  "warnings": []
+}

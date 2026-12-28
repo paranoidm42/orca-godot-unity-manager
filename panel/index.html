@@ -3,50 +3,53 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Godot Builder</title>
+  <title>Godot/Unity Manager</title>
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
-  <div id="gb-root" class="gb-root">
+  <div id="gb-root" class="gb-root" data-engine="godot">
     <header class="gb-header">
-      <div class="gb-brand">
-        <span class="gb-brand-logo" data-icon="godot"></span>
-        <div>
-          <div class="gb-brand-title">Godot Builder</div>
-          <div class="gb-brand-sub">Run · Build · Deploy</div>
-        </div>
-      </div>
+      <span class="gb-engine-badge" data-role="engine-badge" aria-hidden="true">G</span>
+      <button type="button" class="gb-project-sheet-btn" data-action="project-sheet" data-role="project-sheet" aria-haspopup="true" aria-expanded="false">
+        <span class="gb-project-sheet-name"><span data-role="project-name" data-no-i18n>no project</span> <span aria-hidden="true">▾</span></span>
+        <span class="gb-project-sheet-sub" data-role="project-sub"></span>
+      </button>
+      <div id="gb-header-selects" class="gb-header-selects" data-role="header-selects"></div>
+      <span class="gb-header-spacer"></span>
+      <button type="button" class="gb-btn gb-btn-ghost gb-btn-sm" data-action="devices" data-role="devices" title="Devices" aria-label="Devices"><span data-icon="phone"></span><span data-role="devices-count">0</span></button>
+      <button type="button" class="gb-btn gb-btn-ghost gb-btn-sm gb-btn-icon" data-action="help" data-section="start" aria-label="Help" title="Help"><span data-icon="book"></span></button>
+      <button type="button" class="gb-btn gb-btn-ghost gb-btn-sm gb-btn-icon" data-action="global-settings" data-role="global-settings" aria-label="Global settings" title="Global settings"><span data-icon="sliders"></span></button>
     </header>
+    <div id="gb-header-alerts" class="gb-header-alerts" data-role="header-alerts"></div>
+    <div id="gb-project-sheet" class="gb-project-sheet" hidden>
+      <div data-role="project-list"></div>
+      <div data-role="target"></div>
+      <button type="button" class="gb-btn gb-btn-ghost gb-btn-sm" data-action="change-project" data-role="change-project">Add or manage projects</button>
+    </div>
 
-    <nav id="gb-tabs" class="gb-tabs" role="tablist" aria-label="Godot Builder view">
-      <button type="button" role="tab" class="gb-tab is-active" data-view="godot" aria-selected="true">
-        <span data-icon="godot"></span><span>Godot</span>
-      </button>
-      <button type="button" role="tab" class="gb-tab" data-view="android" aria-selected="false">
-        <span data-icon="android"></span><span>Android</span>
-        <span class="gb-tab-count" data-role="android-count" hidden></span>
-      </button>
-      <button type="button" role="tab" class="gb-tab" data-view="screen" aria-selected="false">
-        <span data-icon="eye"></span><span>Screen</span>
-      </button>
-      <button type="button" role="tab" class="gb-tab" data-view="web" aria-selected="false">
-        <span data-icon="globe"></span><span>Web</span>
-      </button>
-      <button type="button" role="tab" class="gb-tab" data-view="settings" aria-selected="false">
-        <span data-icon="gear"></span><span>Settings</span>
-      </button>
+    <nav id="gb-tabs" class="gb-tabs" role="tablist" aria-label="View">
+      <button type="button" role="tab" class="gb-tab is-active" data-view="godot" data-role="play-tab" aria-selected="true"><span>Play</span></button>
+      <button type="button" role="tab" class="gb-tab" data-view="android" aria-selected="false"><span>Android</span><span class="gb-tab-count" data-role="android-count" hidden></span></button>
+      <button type="button" role="tab" class="gb-tab" data-view="web" aria-selected="false"><span>Web</span></button>
+      <button type="button" role="tab" class="gb-tab" data-view="project-settings" aria-selected="false"><span>Project</span></button>
     </nav>
 
     <div id="gb-notice" class="gb-notice" aria-live="polite"></div>
 
     <main class="gb-main">
+      <section id="gb-view-home" class="gb-view" role="tabpanel" aria-label="Home" hidden></section>
       <section id="gb-view-godot" class="gb-view" role="tabpanel" aria-label="Godot"></section>
       <section id="gb-view-android" class="gb-view" role="tabpanel" aria-label="Android" hidden></section>
-      <section id="gb-view-screen" class="gb-view" role="tabpanel" aria-label="Screen" hidden></section>
       <section id="gb-view-web" class="gb-view" role="tabpanel" aria-label="Web" hidden></section>
-      <section id="gb-view-settings" class="gb-view" role="tabpanel" aria-label="Settings" hidden></section>
+      <section id="gb-view-unity" class="gb-view" role="tabpanel" aria-label="Unity" hidden></section>
+      <section id="gb-view-settings" class="gb-view" role="tabpanel" aria-label="Global settings" hidden></section>
+      <section id="gb-view-devices" class="gb-view" role="tabpanel" aria-label="Devices" hidden></section>
+      <section id="gb-view-help" class="gb-view" role="tabpanel" aria-label="Help" hidden></section>
+      <section id="gb-view-project-settings" class="gb-view" role="tabpanel" aria-label="Project settings" hidden></section>
       <div id="gb-console"></div>
     </main>
+
+    <div id="gb-activity" class="gb-activity" aria-live="polite" hidden></div>
 
     <footer id="gb-statusbar" class="gb-statusbar">
       <span class="gb-status-item">
@@ -55,27 +58,45 @@
       </span>
       <span class="gb-status-item" data-role="devices">0 device(s)</span>
       <span class="gb-status-item" data-role="running">0 running</span>
-      <span class="gb-status-item gb-path" data-role="target"></span>
+      <span class="gb-status-item gb-path" data-role="target" data-no-i18n></span>
       <span class="gb-status-item" data-role="busy" hidden>Working…</span>
       <span class="gb-status-spacer"></span>
-      <span class="gb-status-item gb-mono">v0.2.0</span>
+      <span class="gb-status-item gb-mono">v0.3.0</span>
     </footer>
   </div>
 
   <script src="./gb-logic.js"></script>
   <script src="./gb-core.js"></script>
+  <script src="./gb-lang-tr.js"></script>
+  <script src="./gb-i18n.js"></script>
+  <script src="./gb-select.js"></script>
   <script src="./gb-actions.js"></script>
   <script src="./gb-console.js"></script>
+  <script src="./gb-server-form.js"></script>
+  <script src="./gb-remote-form.js"></script>
   <script src="./gb-mirror.js"></script>
   <script src="./gb-target.js"></script>
+  <script src="./gb-play-kit.js"></script>
   <script src="./gb-godot.js"></script>
   <script src="./gb-hosts.js"></script>
+  <script src="./gb-quick.js"></script>
   <script src="./gb-prereqs.js"></script>
   <script src="./gb-drop.js"></script>
-  <script src="./gb-live.js"></script>
   <script src="./gb-android.js"></script>
   <script src="./gb-web.js"></script>
   <script src="./gb-settings.js"></script>
+  <script src="./gb-godot-requirements.js"></script>
+  <script src="./gb-project-settings.js"></script>
+  <script src="./gb-project-menu.js"></script>
+  <script src="./gb-home.js"></script>
+  <script src="./gb-devices.js"></script>
+  <script src="./gb-unity-editor.js"></script>
+  <script src="./gb-unity-packages.js"></script>
+  <script src="./gb-unity-modules.js"></script>
+  <script src="./gb-unity.js"></script>
+  <script src="./gb-unity-build.js"></script>
+  <script src="./gb-help.js"></script>
+  <script src="./gb-info.js"></script>
   <script src="./gb-app.js"></script>
 </body>
 </html>

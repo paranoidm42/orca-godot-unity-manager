@@ -1,0 +1,14 @@
+{
+  "success": true,
+  "command": "close",
+  "data": {
+    "project": "C:\\Games\\Snow",
+    "pid": 29788,
+    "closed": true,
+    "method": "graceful",
+    "reason": "closed",
+    "unsaved": []
+  },
+  "errors": [],
+  "warnings": []
+}

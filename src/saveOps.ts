@@ -22,7 +22,7 @@ export interface SaveOps {
   /** Backs up and deletes the chosen user:// files (Fresh Run step 1). The caller then launches the game. */
   freshRunPrepare(files: string[], confirmed: boolean): Promise<SaveResult>
   /** Puts the files of a Fresh Run safety snapshot back (used when the launch after Fresh Run failed). */
-  undoFreshRun(safetyId: string): Promise<SaveResult>
+  undoFreshRun(safetyId: string, root?: string): Promise<SaveResult>
 }
 
 type Ctx = NonNullable<ReturnType<typeof snapshotCtxFor>['ctx']>
@@ -46,8 +46,8 @@ export function createSaveOps(deps: SaveOpsDeps): SaveOps {
     return inspectSaves(root, blocker)
   }
 
-  const projectCtx = async (): Promise<{ root: string; ctx: Ctx } | SaveResult> => {
-    const root = await deps.activeRoot()
+  const projectCtx = async (rootOverride?: string): Promise<{ root: string; ctx: Ctx } | SaveResult> => {
+    const root = rootOverride ?? (await deps.activeRoot())
     if (root === '') {
       return { ok: false, message: 'Select a project folder first.', save: emptySave() }
     }
@@ -194,8 +194,8 @@ export function createSaveOps(deps: SaveOpsDeps): SaveOps {
       }
     },
 
-    async undoFreshRun(safetyId: string): Promise<SaveResult> {
-      const pc = await projectCtx()
+    async undoFreshRun(safetyId: string, root?: string): Promise<SaveResult> {
+      const pc = await projectCtx(root)
       if (isFailure(pc)) return pc
 
       const result = restoreSnapshot(pc.ctx, safetyId, 'overwrite', deps.now())

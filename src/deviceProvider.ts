@@ -44,7 +44,7 @@ export class AdbDeviceProvider implements DeviceProvider {
       return {
         ok: false,
         devices: [],
-        error: 'ADB path is not set. Use Auto-Detect Tools or set it in Settings.',
+        error: 'ADB path is not set. Use Auto-Detect Tools or set it in Global settings.',
       }
     }
 

@@ -5,9 +5,8 @@
   var queue = Promise.resolve(), guarded = false, lastSend = 0;
 
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
-  function errText(e) { return (e && e.message) ? e.message : String(e); }
   function isRate(e) {
-    var m = errText(e).toLowerCase();
+    var m = GB.errorText(e).toLowerCase();
     return m.indexOf('too many') >= 0 || m.indexOf('rate_limited') >= 0;
   }
   function randomId() {
@@ -166,7 +165,7 @@
       if (job.cancelled) return;
       setStatus(line, message || 'Done');
     } catch (e) {
-      setStatus(line, errText(e));
+      setStatus(line, GB.errorText(e));
     } finally {
       if (running) line.el.classList.remove('gb-muted');
       line.busy = false;

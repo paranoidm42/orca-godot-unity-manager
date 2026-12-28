@@ -2,7 +2,6 @@ import { test } from 'node:test'
 import * as assert from 'node:assert/strict'
 
 import {
-  findPresetByName,
   findPresetByPlatform,
   parseExportPresets,
   pickAndroidPreset,
@@ -79,9 +78,6 @@ test('parses Android export format and picks an Android preset by AAB/APK', () =
 
   const presets = parseExportPresets(text)
 
-  assert.equal(findPresetByName(presets, 'Example APK')?.aab, false)
-  assert.equal(findPresetByName(presets, 'Example AAB')?.aab, true)
-  assert.equal(findPresetByName(presets, 'Example Web')?.aab, true)
 
   assert.equal(pickAndroidPreset(presets, 'Example AAB', true), 'Example AAB')
   assert.equal(pickAndroidPreset(presets, 'Example APK', true), 'Example AAB')
@@ -187,12 +183,6 @@ test('finds a preset by platform case-insensitively and returns undefined when m
   assert.equal(findPresetByPlatform(presets, 'iOS'), undefined)
 })
 
-test('finds a preset by name and returns undefined when missing', () => {
-  const presets = parseExportPresets(androidAndWebCfg)
-
-  assert.equal(findPresetByName(presets, 'Example Web')?.platform, 'Web')
-  assert.equal(findPresetByName(presets, 'Example Missing'), undefined)
-})
 
 test('returns preset names in parsed order', () => {
   const presets = parseExportPresets(androidAndWebCfg)

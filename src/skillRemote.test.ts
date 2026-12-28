@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { installServerSkill } from './skillRemote.ts';
+import { installServerSkill, serverSkillStatus } from './skillRemote.ts';
 
 test('success: code 0 => ok true and correct ssh args', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'skillremote-'));
@@ -132,4 +132,39 @@ test('exec that throws => ok false', async () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('serverSkillStatus: current when remote matches local, read-only ssh', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'skillstatus-'));
+  try {
+    const src = join(dir, 'SKILL.md');
+    writeFileSync(src, 'hello skill');
+    const calls: string[][] = [];
+    const exec = async (_file: string, args: string[]) => {
+      calls.push(args);
+      return { code: 0, stdout: 'hello skill', stderr: '' };
+    };
+    const result = await serverSkillStatus({ source: src, target: 'dev@host', exec, env: {} });
+    assert.equal(result.status, 'current');
+    const cmd = calls[0]!.join(' ');
+    assert.ok(!cmd.includes('mkdir') && !cmd.includes('base64'), cmd);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('serverSkillStatus: outdated on mismatch, missing on ssh failure/empty, invalid target skips exec', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'skillstatus-'));
+  try {
+    const src = join(dir, 'SKILL.md');
+    writeFileSync(src, 'new skill');
+    const outdated = await serverSkillStatus({ source: src, target: 'dev@host', exec: async () => ({ code: 0, stdout: 'old skill', stderr: '' }), env: {} });
+    assert.equal(outdated.status, 'outdated');
+    const missing = await serverSkillStatus({ source: src, target: 'dev@host', exec: async () => ({ code: 1, stdout: '', stderr: 'no file' }), env: {} });
+    assert.equal(missing.status, 'missing');
+    const offline = await serverSkillStatus({ source: src, target: 'dev@host', exec: async () => ({ code: 255, stdout: '', stderr: 'timed out' }), env: {} });
+    assert.equal(offline.ok, false, 'an unreachable server is not "missing"');
+    let called = 0;
+    const invalid = await serverSkillStatus({ source: src, target: 'a b', exec: async () => { called += 1; return { code: 0, stdout: '', stderr: '' }; }, env: {} });
+    assert.equal(invalid.ok, false);
+    assert.equal(called, 0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

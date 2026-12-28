@@ -2,9 +2,10 @@
   'use strict';
 
   let rootEl = null;
+  let godotTemplatesCard = null;
+  let unityModulesCard = null;
 
   const TOOL_KEYS = {
-    godotExecutable: 'godot',
     adbPath: 'adb',
     scrcpyPath: 'scrcpy'
   };
@@ -46,8 +47,11 @@
     const path = opts.path === false
       ? ''
       : `<div class="gb-toolpath" data-role="path-${GB.esc(key)}"></div>`;
+    const browse = opts.browse
+      ? `<button type="button" class="gb-btn gb-btn-ghost gb-btn-sm" data-action="browse" data-key="${GB.esc(key)}"${opts.browse === 'folder' ? ' data-folder="1"' : ''}>Browse…</button>`
+      : '';
     const warn = opts.warn || '';
-    return `<div class="gb-field"><div class="gb-fieldhead"><label class="gb-field-label" for="${GB.esc(id)}">${GB.esc(label)}</label>${badge}</div><input id="${GB.esc(id)}" class="gb-input gb-mono" data-key="${GB.esc(key)}" spellcheck="false" autocomplete="off"${placeholder}${list}>${path}<div class="gb-field-help">${GB.esc(help)}</div>${warn}</div>`;
+    return `<div class="gb-field"><div class="gb-fieldhead"><label class="gb-field-label" for="${GB.esc(id)}">${GB.esc(label)}</label>${badge}</div><div class="gb-row"><input id="${GB.esc(id)}" class="gb-input gb-mono gb-grow" data-key="${GB.esc(key)}" spellcheck="false" autocomplete="off"${placeholder}${list}>${browse}</div>${path}<div class="gb-field-help">${GB.esc(help)}</div>${warn}</div>`;
   }
 
   function setBadge(node, label, className) {
@@ -74,79 +78,127 @@
     return value == null ? '' : String(value);
   }
 
+  // Shared field helpers for the project-settings view (single source).
+  GB.settingsFields = { fieldHtml, setBadge, autoPlaceholder, PROJECT_KEYS };
+
+  // Browse fills the field only; nothing is saved or detected until Save Settings.
+  async function browseIntoField(btn) {
+    const key = btn.getAttribute('data-key');
+    const kind = btn.getAttribute('data-kind');
+    const isFolder = btn.getAttribute('data-folder') === '1' || !kind;
+    try {
+      const res = isFolder
+        ? await GB.rpc('game.pickFolder', undefined, 120000)
+        : await GB.rpc('game.pickFile', { kind: kind }, 120000);
+      if (!res || !res.ok || !res.path || !key) return;
+      GB.set({ form: { ...(GB.state.form || {}), [key]: res.path } });
+      const input = rootEl.querySelector(`input[data-key="${key}"]`);
+      if (input) GB.setValue(input, res.path);
+    } catch (error) {
+      GB.notice(GB.errorText(error), false);
+    }
+  }
+
+  function godotBaseName(path) {
+    const parts = String(path || '').split(/[\\/]/).filter(Boolean);
+    return parts.length ? parts[parts.length - 1] : String(path || '');
+  }
+
+  function godotItems(state) {
+    const g = state && state.godots;
+    if (Array.isArray(g)) return g;
+    return g && Array.isArray(g.items) ? g.items : [];
+  }
+
+  function godotLabel(item) {
+    const version = item && item.version ? String(item.version) : '';
+    return version || godotBaseName(item && item.path);
+  }
+
+  function renderGodotVersions(state) {
+    const host = rootEl && rootEl.querySelector('[data-role="godot-versions"]');
+    if (!host) return;
+    const busy = !!(state && state.busy);
+    const dis = busy ? ' disabled' : '';
+    let h = '<div class="gb-fieldhead"><span class="gb-field-label">Godot versions</span></div>';
+    const items = godotItems(state);
+    if (!items.length) {
+      h += '<div class="gb-small gb-muted">No Godot versions found.</div>';
+    }
+    for (const item of items) {
+      if (!item || !item.path) continue;
+      const isDefault = !!item.default;
+      h += '<div class="gb-row gb-wrap gb-tool-row" data-role="godot-version-row">'
+        + '<div class="gb-grow"><div>' + GB.esc(godotLabel(item)) + '</div>'
+        + '<div class="gb-small gb-muted gb-trunc" title="' + GB.esc(item.path) + '">' + GB.esc(item.path) + '</div></div>';
+      if (isDefault) h += '<span class="gb-badge gb-badge-ok">Default</span>';
+      else h += '<button type="button" class="gb-btn gb-btn-ghost gb-btn-sm" data-action="godot-make-default" data-path="' + GB.esc(item.path) + '"' + dis + '>Make default</button>';
+      if (item.added && !isDefault) {
+        h += '<button type="button" class="gb-btn gb-btn-ghost gb-btn-sm" data-action="godot-remove" data-path="' + GB.esc(item.path) + '"' + dis + '>Remove</button>';
+      }
+      h += '</div>';
+    }
+    h += '<div class="gb-row gb-wrap">'
+      + '<button type="button" class="gb-btn gb-btn-ghost gb-btn-sm" data-action="godot-add-file"' + dis + '>Add version...</button>'
+      + '<button type="button" class="gb-btn gb-btn-ghost gb-btn-sm" data-action="godot-add-folder"' + dis + '>Add folder...</button>'
+      + '</div>';
+    GB.setHtml(host, h);
+  }
+
+  async function addGodotFromPicker(folder) {
+    try {
+      const res = folder
+        ? await GB.rpc('game.pickFolder', undefined, 120000)
+        : await GB.rpc('game.pickFile', { kind: 'godot' }, 120000);
+      if (!res || !res.ok || !res.path) return;
+      await GB.actions.godotVersionOp('godots.add', res.path);
+    } catch (error) {
+      GB.notice(GB.errorText(error), false);
+    }
+  }
+
   function mount(root) {
     rootEl = root;
 
-    const targetWarn = '<div class="gb-field-warn" data-role="target-warn" hidden>Warning: no user in the target; use user@host.</div>';
-
     root.innerHTML = [
-      '<div class="gb-card">',
-      '<div class="gb-card-head">',
-      '<div class="gb-card-title">' + GB.icon('wrench') + '<span>Global Tools</span></div>',
-      '<button type="button" class="gb-btn gb-btn-ghost gb-btn-sm" data-action="detect">' + GB.icon('search') + '<span>Auto-Detect Tools</span></button>',
+      '<div class="gb-row gb-row-between">',
+      '<button type="button" class="gb-btn gb-btn-ghost gb-btn-sm" data-action="back">← Back</button>',
+      '<div class="gb-card-title">' + GB.icon('gear') + GB.helpButton('global-settings') + '<span>Global settings</span><span class="gb-row" data-role="language-buttons"><button type="button" class="gb-btn gb-btn-ghost gb-btn-sm" data-action="language" data-lang="tr" data-no-i18n aria-pressed="false">TR</button><span aria-hidden="true">|</span><button type="button" class="gb-btn gb-btn-ghost gb-btn-sm" data-action="language" data-lang="en" data-no-i18n aria-pressed="true">EN</button></span></div>',
+      '<span data-role="global-summary" class="gb-badge gb-badge-warn"></span>',
+      '<button type="button" class="gb-btn gb-btn-ghost gb-btn-sm" data-action="detect">' + GB.icon('search') + '<span>Auto-Detect</span></button>',
       '</div>',
-      '<div class="gb-card-sub">Godot, ADB and scrcpy are looked up on PATH and in standard install folders. A path you type here is never overwritten.</div>',
-      fieldHtml('godotExecutable'),
-      fieldHtml('adbPath'),
-      fieldHtml('scrcpyPath'),
-      fieldHtml('defaultProjectRoot', { badge: false, path: false }),
+      '<div class="gb-card-sub">This computer only. Each tool appears once; a path you type or browse into a field is kept until you press Save Settings.</div>',
+
+      '<div class="gb-card">',
+      '<div class="gb-card-head"><div class="gb-card-title">' + GB.icon('wrench') + GB.helpButton('general') + '<span>General</span>' + '</div></div>',
+      '<div data-role="prereqs-general"></div>',
       '</div>',
 
       '<div class="gb-card">',
-      '<div class="gb-card-head">',
-      '<div class="gb-card-title">' + GB.icon('godot') + '<span>Project Settings</span></div>',
-      '</div>',
-      '<div class="gb-card-sub">Detected from project.godot and export_presets.cfg. Leave a field empty to use the auto value; a value you type is saved to .godot-builder.json in the project.</div>',
-      '<div class="gb-callout gb-callout-warning" data-role="project-warning" hidden>Select a Godot project on the Godot tab to see its settings.</div>',
-      '<div class="gb-kv" data-role="project-appname-row" hidden><span class="gb-kv-key">App name</span><span class="gb-kv-val" data-role="project-appname"></span></div>',
-      fieldHtml('androidPackage'),
-      fieldHtml('androidPreset', { list: 'gb-dl-android' }),
-      fieldHtml('webPreset', { list: 'gb-dl-web' }),
-      fieldHtml('webOutputDir'),
-      fieldHtml('customWebBuildCmd'),
-      '<datalist id="gb-dl-android"></datalist>',
-      '<datalist id="gb-dl-web"></datalist>',
-      '<div class="gb-callout gb-callout-danger" data-role="override-error" hidden></div>',
+      '<div class="gb-card-head"><div class="gb-card-title">' + GB.icon('godot') + GB.helpButton('godot-tools') + '<span>Godot</span>' + '</div></div>',
+      '<div data-role="prereqs-godot"></div>',
+      '<div data-role="godot-versions"></div>',
+      '<div data-role="godot-templates"></div>',
       '</div>',
 
       '<div class="gb-card">',
-      '<div class="gb-card-head">',
-      '<div class="gb-card-title">' + GB.icon('server') + '<span>Remote SSH AVD</span></div>',
-      '</div>',
-      '<label class="gb-switch"><input type="checkbox" class="gb-switch-input" data-role="remote-enabled"><span class="gb-switch-track"></span><span class="gb-switch-text">Enable Remote SSH AVD</span></label>',
-      '<div class="gb-card-sub" data-role="remote-sub"></div>',
-      '<div data-role="remote-fields" hidden>',
-      fieldHtml('remoteDeviceTarget', { badge: false, path: false, placeholder: 'user@192.168.1.10', warn: targetWarn }),
-      '<div class="gb-row"><input class="gb-input gb-mono" data-role="ssh-port" aria-label="SSH port" placeholder="Port (22)" inputmode="numeric" style="max-width:96px"><input class="gb-input gb-mono gb-grow" data-role="ssh-key" aria-label="SSH key file" placeholder="Key file (optional): ~/.ssh/id_ed25519"><button type="button" class="gb-btn gb-btn-sm gb-btn-primary" data-action="ssh-apply">Apply</button></div>',
-      '<div class="gb-row"><input class="gb-input gb-mono gb-grow" data-role="ssh-jump" aria-label="SSH jump host" placeholder="Jump host (optional): user@bastion"></div>',
-      '<div class="gb-small gb-muted">Port, key and jump host are saved to ~/.ssh/config as a gb-… entry, and the target above becomes that name.</div>',
-      fieldHtml('remoteAvdName', { badge: false, path: false, placeholder: 'pixel_api35' }),
-      fieldHtml('remoteEmulatorBinary', { badge: false, path: false, placeholder: '~/Android/Sdk/emulator/emulator' }),
-      '</div>',
-      '<div data-role="prereqs"></div>',
-      '<div data-role="host-admin"></div>',
+      '<div class="gb-card-head"><div class="gb-card-title">' + GB.icon('box') + GB.helpButton('unity-tools') + '<span>Unity</span>' + '</div></div>',
+      '<div data-role="prereqs-unity"></div>',
+      '<div data-role="unity-modules"></div>',
       '</div>',
 
       '<div class="gb-row gb-row-end">',
       '<button type="button" class="gb-btn gb-btn-primary" data-action="save">' + GB.icon('save') + '<span>Save Settings</span></button>',
-      '</div>',
-
-      '<div class="gb-card">',
-      '<div class="gb-card-head">',
-      '<div class="gb-card-title">Connection &amp; setup check</div>',
-      '<div class="gb-card-actions gb-wrap">',
-      '<span data-role="summary" class="gb-badge gb-badge-warn">0 need action</span>',
-      '<button type="button" class="gb-btn gb-btn-ghost gb-btn-sm" data-action="check">' + GB.icon('refresh') + '<span>Check</span></button>',
-      '<button type="button" class="gb-btn gb-btn-ghost gb-btn-sm" data-action="ssh" disabled>' + GB.icon('server') + '<span>Test SSH Connection</span></button>',
-      '<button type="button" class="gb-btn gb-btn-ghost gb-btn-sm" data-action="toggle-checklist">' + GB.icon('chevron') + '<span data-role="toggle-label">Hide</span></button>',
-      '</div>',
-      '</div>',
-      '<div data-role="checklist"></div>',
       '</div>'
     ].join('');
 
-    GB.prereqsCard.mount(rootEl.querySelector('[data-role="prereqs"]'));
-    GB.hostsCard.mountAdmin(rootEl.querySelector('[data-role="host-admin"]'));
+    if (GB.prereqsCard) {
+      GB.prereqsCard.mount(rootEl.querySelector('[data-role="prereqs-general"]'), { group: 'general' });
+      GB.prereqsCard.mount(rootEl.querySelector('[data-role="prereqs-godot"]'), { group: 'godot' });
+      GB.prereqsCard.mount(rootEl.querySelector('[data-role="prereqs-unity"]'), { group: 'unity' });
+    }
+    if (GB.godotRequirementsCard) godotTemplatesCard = GB.godotRequirementsCard.mount(rootEl.querySelector('[data-role="godot-templates"]'), { global: true });
+    if (GB.unityModulesCard) unityModulesCard = GB.unityModulesCard.mount(rootEl.querySelector('[data-role="unity-modules"]'), { global: true });
 
     root.addEventListener('input', (event) => {
       const input = event.target && event.target.closest ? event.target.closest('input[data-key]') : null;
@@ -157,18 +209,17 @@
       GB.set({ form: { ...(GB.state.form || {}), [key]: input.value } });
     });
 
-    root.addEventListener('change', (event) => {
-      const toggle = event.target && event.target.closest ? event.target.closest('[data-role="remote-enabled"]') : null;
-      if (!toggle || !root.contains(toggle)) return;
-
-      GB.set({ form: { ...(GB.state.form || {}), remoteEnabled: !!toggle.checked } });
-    });
+    // Language is switched from the TR | EN buttons on the title row (click handler below).
 
     root.addEventListener('click', (event) => {
       const target = event.target && event.target.closest ? event.target : null;
       if (!target || !root.contains(target)) return;
 
-      if (target.closest('[data-role="host-admin"] [data-action]')) return;
+      const back = target.closest('[data-action="back"]');
+      if (back) {
+        if (GB.shell && typeof GB.shell.goBack === 'function') GB.shell.goBack();
+        return;
+      }
 
       const detect = target.closest('[data-action="detect"]');
       if (detect) {
@@ -176,36 +227,30 @@
         return;
       }
 
-      const check = target.closest('[data-action="check"]');
-      if (check) {
-        GB.actions.refreshAndroid();
+      const langBtn = target.closest('[data-action="language"]');
+      if (langBtn) {
+        const lang = langBtn.getAttribute('data-lang');
+        if ((lang === 'tr' || lang === 'en') && GB.i18n && typeof GB.i18n.setLanguage === 'function') GB.i18n.setLanguage(lang);
         return;
       }
+      const gvAddFile = target.closest('[data-action="godot-add-file"]');
+      if (gvAddFile) { addGodotFromPicker(false); return; }
+      const gvAddFolder = target.closest('[data-action="godot-add-folder"]');
+      if (gvAddFolder) { addGodotFromPicker(true); return; }
+      const gvDefault = target.closest('[data-action="godot-make-default"]');
+      if (gvDefault) { GB.actions.godotVersionOp('godots.setDefault', gvDefault.getAttribute('data-path') || ''); return; }
+      const gvRemove = target.closest('[data-action="godot-remove"]');
+      if (gvRemove) { GB.actions.godotVersionOp('godots.remove', gvRemove.getAttribute('data-path') || ''); return; }
 
-      const apply = target.closest('[data-action="ssh-apply"]');
-      if (apply) {
-        GB.actions.applySshOptions(rootEl.querySelector('[data-role="ssh-port"]').value, rootEl.querySelector('[data-role="ssh-key"]').value, rootEl.querySelector('[data-role="ssh-jump"]').value);
-        return;
-      }
-
-      const ssh = target.closest('[data-action="ssh"]');
-      if (ssh) {
-        GB.actions.testSsh();
-        return;
-      }
-
-      const toggleChecklist = target.closest('[data-action="toggle-checklist"]');
-      if (toggleChecklist) {
-        const currentRows = GBLogic.setupChecklist(GB.state.settings, GB.state.android, GB.state.sshTest);
-        const currentNeedAction = currentRows.filter((row) => row.status === 'action').length;
-        const currentOpen = GB.state.checklistOpen != null ? GB.state.checklistOpen : currentNeedAction > 0;
-        GB.actions.setChecklistOpen(!currentOpen);
+      const browse = target.closest('[data-action="browse"]');
+      if (browse) {
+        browseIntoField(browse);
         return;
       }
 
       const save = target.closest('[data-action="save"]');
       if (save) {
-        GB.actions.saveSettings();
+        GB.actions.saveGlobalSettings();
       }
     });
   }
@@ -215,31 +260,12 @@
 
     const form = state.form || {};
     const tools = state.tools || null;
-    const projectConfig = state.projectConfig || null;
-    const hasProject = !!(projectConfig && projectConfig.hasProject);
     const busy = !!state.busy;
 
     rootEl.querySelectorAll('input[data-key]').forEach((input) => {
       const key = input.getAttribute('data-key');
       if (key) GB.setValue(input, form[key] == null ? '' : form[key]);
     });
-
-    const remoteEnabled = !!form.remoteEnabled;
-    const remoteToggle = rootEl.querySelector('[data-role="remote-enabled"]');
-    GB.setChecked(remoteToggle, remoteEnabled);
-    GB.show(rootEl.querySelector('[data-role="remote-fields"]'), remoteEnabled);
-    GB.setText(
-      rootEl.querySelector('[data-role="remote-sub"]'),
-      remoteEnabled
-        ? 'SSH credentials are not read or stored by Godot Builder (key login only).'
-        : 'Off: Android uses local USB/ADB only. Turn on to run the emulator on another machine over SSH.'
-    );
-
-    const targetValue = String(form.remoteDeviceTarget == null ? '' : form.remoteDeviceTarget);
-    GB.show(
-      rootEl.querySelector('[data-role="target-warn"]'),
-      Boolean(targetValue.trim() && !targetValue.includes('@'))
-    );
 
     Object.keys(TOOL_KEYS).forEach((key) => {
       const tool = TOOL_KEYS[key];
@@ -274,137 +300,27 @@
       );
     });
 
-    const values = projectConfig && projectConfig.values ? projectConfig.values : {};
-    const sources = projectConfig && projectConfig.sources ? projectConfig.sources : {};
-
-    PROJECT_KEYS.forEach((key) => {
-      const input = rootEl.querySelector(`input[data-key="${key}"]`);
-      if (input) {
-        GB.setDisabled(input, !hasProject);
-        input.placeholder = hasProject ? autoPlaceholder(key, projectConfig) : '';
-      }
-
-      let label = '';
-      let className = '';
-      if (hasProject) {
-        if (sources[key] === 'override') {
-          label = 'Override';
-          className = 'gb-badge-info';
-        } else if (sources[key] === 'auto') {
-          label = 'Auto';
-          className = 'gb-badge-ok';
-        } else if (sources[key] === 'legacy') {
-          label = 'Legacy';
-          className = 'gb-badge-neutral';
-        } else if (sources[key] === 'default') {
-          label = 'Default';
-          className = 'gb-badge-neutral';
-        }
-      }
-
-      setBadge(rootEl.querySelector(`[data-role="badge-${key}"]`), label, className);
-
-      const value = values[key] == null ? '' : String(values[key]);
-      GB.setText(
-        rootEl.querySelector(`[data-role="path-${key}"]`),
-        hasProject && value ? `Using: ${value}` : ''
-      );
+    const currentLang = GB.i18n && typeof GB.i18n.language === 'function' ? GB.i18n.language() : 'en';
+    rootEl.querySelectorAll('[data-action="language"]').forEach((btn) => {
+      const pressed = btn.getAttribute('data-lang') === currentLang ? 'true' : 'false';
+      if (btn.getAttribute('aria-pressed') !== pressed) btn.setAttribute('aria-pressed', pressed);
+      GB.setClass(btn, 'gb-btn-primary', pressed === 'true');
     });
-
-    GB.show(rootEl.querySelector('[data-role="project-warning"]'), !hasProject);
-    GB.show(rootEl.querySelector('[data-role="project-appname-row"]'), hasProject);
-    GB.setText(
-      rootEl.querySelector('[data-role="project-appname"]'),
-      hasProject ? (values.appName || 'unknown') : ''
-    );
-
-    const overrideError = projectConfig && projectConfig.overrideError
-      ? String(projectConfig.overrideError)
-      : '';
-    const overrideErrorEl = rootEl.querySelector('[data-role="override-error"]');
-    GB.setText(overrideErrorEl, overrideError);
-    GB.show(overrideErrorEl, Boolean(overrideError));
-
-    const presets = projectConfig && Array.isArray(projectConfig.presets) ? projectConfig.presets : [];
-    const presetOptions = (platform) => presets
-      .filter((preset) => preset && String(preset.platform).toLowerCase() === platform)
-      .map((preset) => `<option value="${GB.esc(preset.name)}"></option>`)
-      .join('');
-    GB.setHtml(rootEl.querySelector('#gb-dl-android'), presetOptions('android'));
-    GB.setHtml(rootEl.querySelector('#gb-dl-web'), presetOptions('web'));
 
     GB.setDisabled(rootEl.querySelector('[data-action="detect"]'), busy);
     GB.setDisabled(rootEl.querySelector('[data-action="save"]'), busy);
 
-    updateChecklist(state);
-  }
+    const items = GB.prereqsCard && GB.prereqsCard.getItems ? GB.prereqsCard.getItems() : [];
+    const summary = GBLogic.globalToolSummary(items);
+    const summaryEl = rootEl.querySelector('[data-role="global-summary"]');
+    GB.setText(summaryEl, summary);
+    GB.setClass(summaryEl, 'gb-badge-ok', summary === 'All ready');
+    GB.setClass(summaryEl, 'gb-badge-warn', summary !== 'All ready');
 
-  function updateChecklist(state) {
-    if (!rootEl) return;
-
-    const settings = state.settings || {};
-    const remoteOn = Boolean(settings.remoteEnabled);
-    const remoteTarget = settings.remoteDeviceTarget || '';
-    const busy = Boolean(state.busy);
-    const rows = GBLogic.setupChecklist(state.settings || {}, state.android || null, state.sshTest);
-    const needAction = rows.filter((row) => row.status === 'action').length;
-    const okCount = rows.filter((row) => row.status === 'ok').length;
-    const checklistOpen = state.checklistOpen != null ? state.checklistOpen : needAction > 0;
-
-    const summary = rootEl.querySelector('[data-role="summary"]');
-    GB.setText(summary, needAction ? `${needAction} need action` : `${okCount} of ${rows.length} OK`);
-    GB.setClass(summary, 'gb-badge-warn', needAction > 0);
-    GB.setClass(summary, 'gb-badge-ok', needAction === 0);
-
-    const toggleLabel = rootEl.querySelector('[data-role="toggle-label"]');
-    GB.setText(toggleLabel, checklistOpen ? 'Hide' : 'Show');
-
-    const checklist = rootEl.querySelector('[data-role="checklist"]');
-    // The ring is always visible; the chips (open) or the one-line summary (closed) sit beside it.
-    const total = rows.length;
-    const ratio = total ? okCount / total : 0;
-    const circumference = 2 * Math.PI * 34;
-    const offset = circumference * (1 - ratio);
-    let side;
-    let actionHints = '';
-    if (checklistOpen) {
-      const chips = rows.map((row) => {
-        const chipClass = row.status === 'ok'
-          ? 'gb-chip-ok'
-          : row.status === 'action'
-            ? 'gb-chip-action'
-            : 'gb-chip-info';
-        const iconName = row.status === 'ok' ? 'check' : row.status === 'action' ? 'warn' : 'info';
-        const stateLabel = row.status === 'ok' ? 'OK' : row.status === 'action' ? 'Action' : 'Info';
-        return `<div class="gb-chip ${chipClass}" title="${GB.esc(row.detail)}"><span class="gb-chip-label">${GB.esc(row.label)}</span><span class="gb-chip-state">${GB.icon(iconName)}${stateLabel}</span></div>`;
-      }).join('');
-      side = `<div class="gb-chips">${chips}</div>`;
-      actionHints = rows
-        .filter((row) => row.status === 'action')
-        .map((row) => `<div class="gb-hint">${GB.esc(`${row.label}: ${row.detail}`)}</div>`)
-        .join('');
-    } else {
-      const collapsed = needAction
-        ? `${needAction} of ${total} checks need action. Press Show for details.`
-        : `${okCount} of ${total} checks OK.`;
-      side = `<div class="gb-small gb-muted">${GB.esc(collapsed)}</div>`;
-    }
-    GB.setHtml(checklist, `
-        <div class="gb-checklist">
-          <svg class="gb-ring" viewBox="0 0 80 80" width="80" height="80" aria-label="${GB.esc(`${okCount} of ${total} checks OK`)}">
-            <circle class="gb-ring-track" cx="40" cy="40" r="34" stroke-width="7" fill="none"></circle>
-            <circle class="gb-ring-value" cx="40" cy="40" r="34" stroke-width="7" fill="none" stroke-dasharray="${circumference.toFixed(2)}" stroke-dashoffset="${offset.toFixed(2)}" transform="rotate(-90 40 40)"></circle>
-            <text class="gb-ring-text" x="40" y="40">${okCount} of ${total}</text>
-            <text class="gb-ring-sub" x="40" y="54">OK</text>
-          </svg>
-          ${side}
-        </div>
-        ${actionHints}
-      `);
-
-    GB.show(rootEl.querySelector('[data-action="ssh"]'), remoteOn);
-    GB.setDisabled(rootEl.querySelector('[data-action="ssh"]'), busy || !remoteTarget.trim());
-    GB.setDisabled(rootEl.querySelector('[data-action="check"]'), busy || Boolean(state.androidLoading));
+    renderGodotVersions(state);
+    if (!state.godots && GB.actions && GB.actions.refreshGodots) GB.actions.refreshGodots();
+    if (godotTemplatesCard) godotTemplatesCard.update(state);
+    if (unityModulesCard) unityModulesCard.update(state);
   }
 
   GB.registerView('settings', { mount, update });

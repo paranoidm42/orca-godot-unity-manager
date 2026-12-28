@@ -1,9 +1,9 @@
 {
   "manifestVersion": 2,
   "id": "remote-ops",
-  "name": "Godot Builder",
-  "version": "0.2.0",
-  "description": "Local Godot development, Web build with a local test server, and optional Android build/device workflows.",
+  "name": "Godot/Unity Manager",
+  "version": "0.3.0",
+  "description": "Local Godot and Unity development, Web build with a local test server, and optional Android build/device workflows.",
   "engines": {
     "orca": ">=1.4.247"
   },
@@ -14,26 +14,13 @@
     "panels": [
       {
         "id": "remote-ops",
-        "title": "Godot Builder",
+        "title": "Godot/Unity Manager",
         "icon": "blocks",
         "entry": "panel/index.html",
         "ui": "html"
       }
     ],
-    "commands": [
-      {
-        "id": "remoteOps.startEmulator",
-        "title": "Godot Builder: Start Remote AVD"
-      },
-      {
-        "id": "remoteOps.stopEmulator",
-        "title": "Godot Builder: Stop Remote AVD"
-      },
-      {
-        "id": "remoteOps.restartTunnel",
-        "title": "Godot Builder: Restart ADB Tunnel"
-      }
-    ],
+    "commands": [],
     "settings": [
       {
         "key": "godotExecutable",
@@ -75,30 +62,6 @@
         "key": "webExportPreset",
         "type": "string",
         "title": "Web Export Preset (fallback; empty = read from export_presets.cfg)",
-        "default": ""
-      },
-      {
-        "key": "remoteEnabled",
-        "type": "boolean",
-        "title": "Enable Remote SSH AVD",
-        "default": false
-      },
-      {
-        "key": "remoteDeviceTarget",
-        "type": "string",
-        "title": "Remote Device SSH Target (user@host)",
-        "default": ""
-      },
-      {
-        "key": "remoteAvdName",
-        "type": "string",
-        "title": "Remote AVD Name",
-        "default": ""
-      },
-      {
-        "key": "remoteEmulatorBinary",
-        "type": "string",
-        "title": "Remote Emulator Binary",
         "default": ""
       }
     ]

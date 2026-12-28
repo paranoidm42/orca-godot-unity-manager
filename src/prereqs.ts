@@ -2,8 +2,11 @@ import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { type Exec, defaultExec } from './mirror.ts';
+import { defaultGodotDataDir, editorToolPaths } from './engines/godot/requirements.ts';
+import type { PrereqGroup } from './protocol.ts';
+export type { PrereqGroup }
 
-export type PrereqId = 'git' | 'ssh' | 'adb' | 'scrcpy' | 'mutagen' | 'godot';
+export type PrereqId = 'git' | 'ssh' | 'adb' | 'scrcpy' | 'mutagen' | 'godot' | 'jdk' | 'androidSdk' | 'unityCli';
 export interface PrereqItem {
   id: PrereqId;
   label: string;
@@ -11,13 +14,15 @@ export interface PrereqItem {
   detail: string;
   canInstall: boolean;
   hint: string;
+  group: PrereqGroup;
 }
 export interface PrereqDeps {
   env: NodeJS.ProcessEnv;
   home?: string;
   platform?: NodeJS.Platform;
   exec?: Exec;
-  detect: () => Promise<Partial<Record<'godot' | 'adb' | 'scrcpy', { path: string }>>>;
+  godotDataDir?: string;
+  detect: () => Promise<Partial<Record<'godot' | 'adb' | 'scrcpy' | 'jdk' | 'androidSdk' | 'unityCli', { path: string }>>>;
   exists?: (p: string) => boolean;
 }
 
@@ -30,15 +35,31 @@ const LABELS: Record<PrereqId, string> = {
   scrcpy: 'scrcpy (phone mirror)',
   mutagen: 'Mutagen (folder sync)',
   godot: 'Godot engine',
+  jdk: 'JDK (Java SDK)',
+  androidSdk: 'Android SDK',
+  unityCli: 'Unity CLI',
 };
 
-const ORDER: PrereqId[] = ['git', 'ssh', 'adb', 'scrcpy', 'mutagen', 'godot'];
+const GROUPS: Record<PrereqId, PrereqGroup> = {
+  git: 'general',
+  ssh: 'general',
+  adb: 'general',
+  scrcpy: 'general',
+  mutagen: 'general',
+  godot: 'godot',
+  jdk: 'godot',
+  androidSdk: 'godot',
+  unityCli: 'unity',
+};
+
+const ORDER: PrereqId[] = ['git', 'ssh', 'adb', 'scrcpy', 'mutagen', 'godot', 'jdk', 'androidSdk', 'unityCli'];
 
 const WINGET_IDS: Partial<Record<PrereqId, string>> = {
   git: 'Git.Git',
   adb: 'Google.PlatformTools',
   scrcpy: 'Genymobile.scrcpy',
   godot: 'GodotEngine.GodotEngine',
+  unityCli: 'Unity.CLI',
 };
 
 function nonWinHint(id: PrereqId): string {
@@ -55,6 +76,12 @@ function nonWinHint(id: PrereqId): string {
       return 'github.com/mutagen-io/mutagen/releases';
     case 'godot':
       return 'godotengine.org/download';
+    case 'jdk':
+      return 'Set the JDK path in the Godot editor (Editor Settings > Export > Android > Java SDK Path).';
+    case 'androidSdk':
+      return 'Set the Android SDK path in the Godot editor (Editor Settings > Export > Android > Android SDK Path).';
+    case 'unityCli':
+      return 'Install Unity CLI (winget install -e --id Unity.CLI on Windows).';
   }
 }
 
@@ -73,12 +100,12 @@ export function createPrereqs(deps: PrereqDeps): {
   const isWin = platform === 'win32';
   const exeName = isWin ? 'mutagen.exe' : 'mutagen';
 
-  const canInstall = (id: PrereqId): boolean => isWin && id !== 'ssh';
+  const canInstall = (id: PrereqId): boolean => isWin && id !== 'ssh' && id !== 'jdk' && id !== 'androidSdk';
 
   const hintFor = (id: PrereqId): string => {
     if (isWin) {
       if (id === 'ssh') return WIN_SSH_HINT;
-      return canInstall(id) ? '' : WIN_SSH_HINT;
+      return canInstall(id) ? '' : nonWinHint(id);
     }
     return nonWinHint(id);
   };
@@ -138,11 +165,19 @@ export function createPrereqs(deps: PrereqDeps): {
   };
 
   const runStatus = async (): Promise<{ platform: string; items: PrereqItem[] }> => {
-    let detected: Partial<Record<'godot' | 'adb' | 'scrcpy', { path: string }>> = {};
+    let detected: Partial<Record<'godot' | 'adb' | 'scrcpy' | 'jdk' | 'androidSdk' | 'unityCli', { path: string }>> = {};
     try {
       detected = await detect();
     } catch {
       detected = {};
+    }
+    // JDK / Android SDK come from the Godot requirements status (editor settings).
+    let toolPaths: ReturnType<typeof editorToolPaths> | null = null;
+    if (!detected.jdk || !detected.androidSdk) {
+      try {
+        const dir = deps.godotDataDir ?? defaultGodotDataDir(env);
+        if (dir) toolPaths = editorToolPaths(dir, exists);
+      } catch { toolPaths = null; }
     }
 
     const items: PrereqItem[] = [];
@@ -150,8 +185,20 @@ export function createPrereqs(deps: PrereqDeps): {
     for (const id of ORDER) {
       let installed = false;
       let detail = '';
+      let hintOverride: string | null = null;
 
-      if (id === 'adb' || id === 'scrcpy' || id === 'godot') {
+      if (id === 'jdk' || id === 'androidSdk') {
+        const d = detected[id];
+        const tp = toolPaths?.[id];
+        if (d && d.path) { installed = true; detail = d.path; }
+        else if (tp?.path) { installed = true; detail = tp.path; }
+        else hintOverride = tp?.hint ?? nonWinHint(id);
+      } else if (id === 'unityCli') {
+        // Path comes from detect() (worker.ts), which uses the same locate()
+        // as engines/unity/unityCli.ts (PATH, UNITY_CLI_PATH, LOCALAPPDATA).
+        const d = detected.unityCli;
+        if (d && d.path) { installed = true; detail = d.path; }
+      } else if (id === 'adb' || id === 'scrcpy' || id === 'godot') {
         try {
           const d = detected[id];
           if (d && d.path) {
@@ -182,7 +229,8 @@ export function createPrereqs(deps: PrereqDeps): {
         installed,
         detail,
         canInstall: canInstall(id),
-        hint: hintFor(id),
+        hint: hintOverride ?? hintFor(id),
+        group: GROUPS[id],
       });
     }
 
@@ -250,7 +298,7 @@ export function createPrereqs(deps: PrereqDeps): {
     if (!isWin) {
       return { ok: false, message: hintFor(pid) };
     }
-    if (pid === 'ssh') {
+    if (pid === 'ssh' || pid === 'jdk' || pid === 'androidSdk') {
       return { ok: false, message: hintFor(pid) };
     }
 

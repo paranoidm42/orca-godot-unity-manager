@@ -265,6 +265,69 @@ test('install bogus returns Unknown tool; install ssh win32 returns false with h
   assert.ok(ssh.message.length > 0);
 });
 
+test('status groups and new items jdk/androidSdk/unityCli', async () => {
+  const exec = makeExec(() => ({ code: -1, stdout: '', stderr: '' }));
+  const prereqs = createPrereqs({
+    env: {}, home: '/h', platform: 'win32', exec,
+    detect: async () => ({ jdk: { path: '/jdk' }, unityCli: { path: '/unity' } }),
+    exists: () => false, godotDataDir: '/nonexistent-gb-test',
+  });
+  const s = await prereqs.status();
+  const byId = new Map(s.items.map((it) => [it.id, it]));
+  assert.equal(byId.get('git')?.group, 'general');
+  assert.equal(byId.get('godot')?.group, 'godot');
+  assert.equal(byId.get('jdk')?.group, 'godot');
+  assert.equal(byId.get('jdk')?.installed, true);
+  assert.equal(byId.get('jdk')?.detail, '/jdk');
+  assert.equal(byId.get('jdk')?.canInstall, false);
+  assert.equal(byId.get('androidSdk')?.group, 'godot');
+  assert.equal(byId.get('androidSdk')?.installed, false);
+  assert.ok((byId.get('androidSdk')?.hint.length ?? 0) > 0);
+  assert.equal(byId.get('unityCli')?.group, 'unity');
+  assert.equal(byId.get('unityCli')?.installed, true);
+  assert.equal(byId.get('unityCli')?.detail, '/unity');
+  assert.equal(byId.get('unityCli')?.canInstall, true);
+});
+
+test('unityCli comes only from detect() path (same locate() as unityCli.ts), never exec fallback', async () => {
+  // Even if `unity --version` would succeed via PATH, without a detect() path
+  // (worker.ts passes createUnityCli(...).locate(), incl. LOCALAPPDATA\Unity\bin)
+  // the item stays not installed; with a path, that path is shown.
+  const exec = makeExec((file, args) => file === 'unity' && args[0] === '--version'
+    ? { code: 0, stdout: '1.0.0', stderr: '' } : { code: -1, stdout: '', stderr: '' });
+  const missing = createPrereqs({
+    env: {}, home: '/h', platform: 'win32', exec,
+    detect: async () => ({}), exists: () => false, godotDataDir: '/nonexistent-gb-test',
+  });
+  const s1 = await missing.status();
+  const item1 = s1.items.find((it) => it.id === 'unityCli');
+  assert.equal(item1?.installed, false);
+  assert.equal(item1?.detail, '');
+  assert.ok(!exec.calls.some((c) => c.file === 'unity'));
+
+  const foundPath = 'C:\\Users\\x\\AppData\\Local\\Unity\\bin\\unity.exe';
+  const found = createPrereqs({
+    env: {}, home: '/h', platform: 'win32', exec,
+    detect: async () => ({ unityCli: { path: foundPath } }), exists: () => false, godotDataDir: '/nonexistent-gb-test',
+  });
+  const s2 = await found.status();
+  const item2 = s2.items.find((it) => it.id === 'unityCli');
+  assert.equal(item2?.installed, true);
+  assert.equal(item2?.detail, foundPath);
+});
+
+test('install unityCli on win32 uses winget Unity.CLI', async () => {
+  const exec = makeExec((file, args) => file === 'winget' && args.includes('Unity.CLI')
+    ? { code: 0, stdout: '', stderr: '' } : { code: -1, stdout: '', stderr: '' });
+  const prereqs = createPrereqs({
+    env: {}, home: '/h', platform: 'win32', exec,
+    detect: async () => ({}), exists: () => false, godotDataDir: '/nonexistent-gb-test',
+  });
+  const res = await prereqs.install('unityCli');
+  assert.equal(res.ok, true);
+  assert.ok(exec.calls.some((c) => c.file === 'winget' && c.args.includes('Unity.CLI')));
+});
+
 test('install mutagen on win32 downloads and extracts into temp home', async () => {
   const home = mkdtempSync(join(tmpdir(), 'prereqs-test-'));
   try {

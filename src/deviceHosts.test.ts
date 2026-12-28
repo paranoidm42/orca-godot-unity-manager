@@ -18,7 +18,13 @@ function makeDeps(options: any = {}) {
   const delays: number[] = [];
   const saveCalls: HostsSaved[] = [];
 
+  const sshConfigCalls: string[] = [];
   const deps: HostDeps = {
+    sshConfig: async (target) => {
+      sshConfigCalls.push(target);
+      const stdout = typeof options.sshConfigOutput === 'function' ? options.sshConfigOutput(target) : options.sshConfigOutput ?? '';
+      return { code: options.sshConfigCode ?? 0, stdout, stderr: '' };
+    },
     ssh: async (target, command) => {
       sshCalls.push({ target, command });
 
@@ -126,6 +132,7 @@ function makeDeps(options: any = {}) {
       delays.push(ms);
     },
 
+    now: options.now,
     load: async () => clone(saved),
 
     save: async (value) => {
@@ -145,6 +152,7 @@ function makeDeps(options: any = {}) {
     delays,
     saveCalls,
     getSaved: () => clone(saved),
+    sshConfigCalls,
   };
 }
 
@@ -178,6 +186,22 @@ function tunnelArgsFor(link: HostLink): string[] {
     link.target,
   ];
 }
+
+test('list resolves names via ssh -G and caches them', async () => {
+  const fake = makeDeps({
+    saved: { hosts: ['gb-alice-main-2222', 'bob@plain.example'], links: [] },
+    sshConfigOutput: (t: string) => t === 'gb-alice-main-2222'
+      ? 'hostname main.example\nuser alice\nport 2222\n'
+      : 'hostname plain.example\nuser bob\nport 22\n',
+  });
+  const hosts = createDeviceHosts(fake.deps);
+  const first = await hosts.list();
+  assert.equal(first.names['gb-alice-main-2222'], 'alice@main.example:2222');
+  assert.equal(first.names['bob@plain.example'], 'bob@plain.example');
+  const count = fake.sshConfigCalls.length;
+  await hosts.list();
+  assert.equal(fake.sshConfigCalls.length, count);
+});
 
 test('bad target and serial are rejected without any ssh call', async () => {
   const fake = makeDeps({ saved: { hosts: ['host'], links: [] } });
@@ -493,11 +517,28 @@ test('restore skips links that are already listed', async () => {
   assert.equal(fake.portOpenCalls.length, 0);
 });
 
+// Local adb listing whose phone turns to 'device' from the second look on (after the connect).
+const comesOnline = (port: number, before = '') => {
+  let looks = 0;
+  return () => `List of devices attached\n${++looks > 1 ? `127.0.0.1:${port}\tdevice\n` : before ? `127.0.0.1:${port}\t${before}\n` : ''}`;
+};
+
+test('a phone that stays offline after connect is a failure and backs off', async () => {
+  const fake = makeDeps({
+    saved: { hosts: ['host'], links: [makeLink({ localPort: 16004 })] },
+    adbDevices: 'List of devices attached\n127.0.0.1:16004\toffline\n',
+    portOpen: async () => true,
+  });
+  const hosts = createDeviceHosts(fake.deps);
+  assert.equal(await hosts.restore(), false);
+  assert.equal(hosts.restorePending(), false);
+});
+
 test('restore connects a missing link when its tunnel is already up', async () => {
   const link = makeLink({ localPort: 16001 });
   const fake = makeDeps({
     saved: { hosts: ['host'], links: [link] },
-    adbDevices: 'List of devices attached\n',
+    adbDevices: comesOnline(16001),
     portOpen: async () => true,
   });
   const hosts = createDeviceHosts(fake.deps);
@@ -508,6 +549,7 @@ test('restore connects a missing link when its tunnel is already up', async () =
   assert.deepEqual(fake.adbCalls, [
     ['devices'],
     ['connect', '127.0.0.1:16001'],
+    ['devices'],
   ]);
   assert.equal(fake.tunnels.length, 0);
 });
@@ -517,7 +559,7 @@ test('restore starts a tunnel for a missing link when the port is down', async (
   let portChecks = 0;
   const fake = makeDeps({
     saved: { hosts: ['host'], links: [link] },
-    adbDevices: 'List of devices attached\n',
+    adbDevices: comesOnline(16002),
     portOpen: async () => {
       portChecks++;
       return portChecks > 1;
@@ -541,7 +583,7 @@ test('restore disconnects then connects an offline link', async () => {
   const link = makeLink({ localPort: 16003 });
   const fake = makeDeps({
     saved: { hosts: ['host'], links: [link] },
-    adbDevices: 'List of devices attached\n127.0.0.1:16003\toffline\n',
+    adbDevices: comesOnline(16003, 'offline'),
     portOpen: async () => true,
   });
   const hosts = createDeviceHosts(fake.deps);
@@ -555,6 +597,7 @@ test('restore disconnects then connects an offline link', async () => {
       'devices',
       'disconnect 127.0.0.1:16003',
       'connect 127.0.0.1:16003',
+      'devices',
     ],
   );
 });
@@ -573,4 +616,75 @@ test('restore recreates the server forward for a missing forwarded link', async 
   assert.ok(
     fake.sshCalls.some((call) => call.command.includes("-s 'ABC123' forward tcp:40000 tcp:5555")),
   );
+});
+
+test('restore backs off a failing link for 60s doubling to 600s and skips it meanwhile', async () => {
+  let now = 0;
+  const fake = makeDeps({
+    saved: { hosts: ['host'], links: [makeLink()] },
+    adbDevices: 'List of devices attached\n',
+    portOpen: async () => false,
+    now: () => now,
+  });
+  const hosts = createDeviceHosts(fake.deps);
+  await hosts.restore();
+  assert.equal(hosts.restorePending(), false);
+  const tunnelsAfterFail = fake.tunnels.length;
+  await hosts.restore();
+  assert.equal(fake.tunnels.length, tunnelsAfterFail);
+  now += 59_999;
+  assert.equal(hosts.restorePending(), false);
+  now += 1;
+  assert.equal(hosts.restorePending(), true);
+  await hosts.restore(); // fails again: next backoff is 120s
+  now += 119_999;
+  assert.equal(hosts.restorePending(), false);
+  now += 1;
+  assert.equal(hosts.restorePending(), true);
+});
+
+test('connect clears backoff for the link', async () => {
+  let now = 0;
+  let open = false;
+  let checks = 0;
+  const fake = makeDeps({
+    saved: { hosts: ['host'], links: [makeLink()] },
+    scanOutput: 'List of devices attached\nABC123\tdevice model:Pixel_5\n',
+    adbDevices: () => (open ? 'List of devices attached\n127.0.0.1:16000\tdevice\n' : 'List of devices attached\n'),
+    portOpen: async () => open && ++checks > 1,
+    now: () => now,
+  });
+  const hosts = createDeviceHosts(fake.deps);
+  await hosts.restore();
+  assert.equal(hosts.restorePending(), false);
+  open = true;
+  await hosts.connect('host', 'ABC123');
+  assert.equal(hosts.restorePending(), true);
+});
+
+test('scan allows project servers and reports localState from local adb', async () => {
+  const link = makeLink({ target: 'proj', localPort: 16000 });
+  const fake = makeDeps({
+    saved: { hosts: [], links: [link] },
+    scanOutput: 'List of devices attached\nABC123\tdevice model:Pixel_5\nXYZ9\tdevice model:Other\n',
+    adbDevices: 'List of devices attached\n127.0.0.1:16000\toffline\n',
+  });
+  const hosts = createDeviceHosts(fake.deps);
+  assert.equal((await hosts.scan('proj')).ok, false);
+  const res = await hosts.scan('proj', ['proj']);
+  assert.equal(res.ok, true);
+  assert.equal(res.devices[0].localState, 'offline');
+  assert.equal(res.devices[1].localState, null);
+});
+
+test('connect on a project server saves it first', async () => {
+  const fake = makeDeps({
+    saved: { hosts: [], links: [] },
+    scanOutput: 'List of devices attached\nemulator-5554\tdevice model:Pixel\n',
+  });
+  const hosts = createDeviceHosts(fake.deps);
+  assert.equal((await hosts.connect('proj', 'emulator-5554')).ok, false);
+  const res = await hosts.connect('proj', 'emulator-5554', ['proj']);
+  assert.equal(res.ok, true);
+  assert.deepEqual(fake.getSaved().hosts, ['proj']);
 });
