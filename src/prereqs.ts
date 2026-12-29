@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { type Exec, defaultExec } from './mirror.ts';
@@ -24,7 +25,10 @@ export interface PrereqDeps {
   godotDataDir?: string;
   detect: () => Promise<Partial<Record<'godot' | 'adb' | 'scrcpy' | 'jdk' | 'androidSdk' | 'unityCli', { path: string }>>>;
   exists?: (p: string) => boolean;
+  mutagenZipSha256?: string;
 }
+
+const MUTAGEN_ZIP_SHA256 = '76f8223d5e6b607efdd9516473669ae5492e4f142887352d59bc6934d1f07a2d';
 
 const MUTAGEN_VERSION = '0.18.1';
 
@@ -271,6 +275,14 @@ export function createPrereqs(deps: PrereqDeps): {
       if (dl.code !== 0) {
         const detail = (dl.stderr || dl.stdout).trim();
         return { ok: false, message: `Download failed: ${detail.slice(Math.max(0, detail.length - 300))}` };
+      }
+      let digest = '';
+      try {
+        digest = createHash('sha256').update(readFileSync(zip)).digest('hex');
+      } catch {}
+      if (digest !== (deps.mutagenZipSha256 ?? MUTAGEN_ZIP_SHA256)) {
+        try { rmSync(zip, { force: true }); } catch {}
+        return { ok: false, message: 'The Mutagen download could not be verified and was deleted. Try again.' };
       }
       const ex = await exec('tar', ['-xf', zip, '-C', mutagenDir], env, 120000);
       if (ex.code !== 0) {

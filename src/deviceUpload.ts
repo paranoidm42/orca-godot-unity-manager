@@ -144,6 +144,19 @@ export function createDeviceUpload(deps: UploadDeps): {
 } {
   const uploads = new Map<string, UploadRecord>();
 
+  // Stale tmpRoot entries from earlier runs: drop anything untouched for over a day.
+  void (async () => {
+    try {
+      const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+      for (const entry of await readdir(deps.tmpRoot).catch(() => [])) {
+        const target = path.join(deps.tmpRoot, entry);
+        try {
+          if ((await stat(target)).mtimeMs < cutoff) await rm(target, { recursive: true, force: true });
+        } catch {}
+      }
+    } catch {}
+  })();
+
   function cleanupFinished(): void {
     const finished: UploadRecord[] = [];
     for (const record of uploads.values()) {

@@ -314,3 +314,30 @@ test('index.html loads language scripts and marks name slots', () => {
     else assert.ok(src.includes('data-no-i18n'), f)
   }
 })
+
+test('real Turkish dict: Skipped texts and process-list blocker', () => {
+  const sandbox: Record<string, any> = {}
+  sandbox.window = sandbox; sandbox.globalThis = sandbox
+  vm.createContext(sandbox)
+  vm.runInContext(readFileSync(join(PANEL, 'gb-lang-tr.js'), 'utf8'), sandbox)
+  const tr = sandbox.GB.languages.tr
+  const translate = (text: string): string => {
+    if (text in tr.exact) return tr.exact[text]
+    for (const [re, repl] of tr.patterns) {
+      const m = text.match(re)
+      if (!m) continue
+      let out = String(repl).replace(/\{(\d+)\}/g, (_a: string, n: string) => translate(m[Number(n)] ?? ''))
+      out = out.replace(/\$(\d+)/g, (_a: string, n: string) => m[Number(n)] ?? '')
+      return out
+    }
+    return text
+  }
+  assert.equal(
+    translate('Restored 1 file(s), removed 0 file(s). Safety snapshot: s1. Skipped 1 file(s): missing.cfg.'),
+    '1 dosya geri yüklendi, 0 dosya kaldırıldı. Güvenlik yedeği: s1. 1 dosya atlandı: missing.cfg.')
+  assert.equal(translate('Skipped 2 file(s): a.cfg, b.cfg.'), '2 dosya atlandı: a.cfg, b.cfg.')
+  assert.equal(translate('No files removed. Skipped 1 file(s): x.cfg.'), 'Dosya kaldırılmadı. 1 dosya atlandı: x.cfg.')
+  assert.equal(
+    translate('Fresh Run was not started: a possible Godot process for this project (process list unavailable) is still running; close it first. No files were changed.'),
+    'Temiz başlangıç başlatılmadı: bu proje için olası bir Godot işlemi (işlem listesi alınamadı) hâlâ çalışıyor; önce kapat. Hiçbir dosya değiştirilmedi.')
+})

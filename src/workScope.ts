@@ -37,6 +37,8 @@ export interface WorkScope {
 
 const storage = new AsyncLocalStorage<WorkScope>()
 const active = new Map<string, Set<WorkScope>>()
+const allChildren = new Set<KillableChild>()
+const forceKilled = new Set<KillableChild>()
 
 function addActive(scope: WorkScope): void {
   let scopes = active.get(scope.name)
@@ -80,6 +82,11 @@ export function runWithWorkScope<T>(name: string, fn: () => Promise<T> | T): Pro
 
 export function registerChild(child: KillableChild): WorkScope | undefined {
   const scope = storage.getStore()
+  allChildren.add(child)
+  child.once?.('close', () => {
+    allChildren.delete(child)
+    queueMicrotask(() => forceKilled.delete(child))
+  })
   if (!scope) return undefined
   scope.children.add(child)
   addActive(scope)
@@ -88,6 +95,17 @@ export function registerChild(child: KillableChild): WorkScope | undefined {
     prune(scope)
   })
   return scope
+}
+
+export function wasForceKilled(child: KillableChild): boolean { return forceKilled.has(child) }
+
+export function killAllRegisteredChildren(exclude?: ReadonlySet<KillableChild>): number {
+  for (const scopes of active.values()) {
+    for (const scope of scopes) scope.cancelled = true
+  }
+  const children = [...allChildren].filter((child) => !exclude?.has(child))
+  for (const child of children) { forceKilled.add(child); killChildTree(child) }
+  return children.length
 }
 
 export function killChildTree(child: KillableChild): void {

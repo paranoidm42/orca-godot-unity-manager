@@ -518,18 +518,7 @@ export function createMirrors(deps: {
       }
     }
 
-    const baseName = path.basename(remotePath);
-    let slug = baseName.toLowerCase().replace(/[^a-z0-9]/g, '-').replace(/^-+|-+$/g, '');
-    if (slug.length > 30) slug = slug.slice(0, 30);
-    if (!slug) slug = 'project';
-    const hashInput = patterns.length
-      ? `${target}\n${remotePath}\n${localPath}\n${patterns.join('\n')}`
-      : `${target}\n${remotePath}\n${localPath}`;
-    const hex = createHash('sha256')
-      .update(hashInput)
-      .digest('hex')
-      .slice(0, 6);
-    const name = `gb-${slug}-${hex}`;
+    const name = deriveName(target, remotePath, localPath, patterns);
 
     try {
       mkdirSync(localPath, { recursive: true });
@@ -615,54 +604,14 @@ export function createMirrors(deps: {
     if (same) {
       return { ok: true, message: 'Nothing changed.' };
     }
-    const baseName = path.basename(current.remotePath);
-    let slug = baseName.toLowerCase().replace(/[^a-z0-9]/g, '-').replace(/^-+|-+$/g, '');
-    if (slug.length > 30) slug = slug.slice(0, 30);
-    if (!slug) slug = 'project';
-    const hashInput = patterns.length
-      ? `${current.target}\n${current.remotePath}\n${current.localPath}\n${patterns.join('\n')}`
-      : `${current.target}\n${current.remotePath}\n${current.localPath}`;
-    const hex = createHash('sha256')
-      .update(hashInput)
-      .digest('hex')
-      .slice(0, 6);
-    let newName = `gb-${slug}-${hex}`;
-    if (newName === name) {
-      newName = `gb-${slug}-${hex.slice(0, 5)}0`;
-    }
-    const mode = current.oneWay ? 'one-way' : 'two-way';
-    const createRes = await exec(
-      mg,
-      buildCreateArgs({
-        name: newName,
-        target: current.target,
-        remotePath: current.remotePath,
-        localPath: current.localPath,
-        mode,
-        patterns: effectivePatterns,
-        paused: true,
-      }),
-      callEnv,
-      300000,
-    );
-    if (createRes.code !== 0) {
-      const detail = lastNonEmptyLine(createRes.stderr) || lastNonEmptyLine(createRes.stdout) || 'Sync create failed';
-      return { ok: false, message: detail };
-    }
-    const termRes = await exec(mg, ['sync', 'terminate', name], callEnv, 60000);
-    if (termRes.code !== 0) {
-      await exec(mg, ['sync', 'terminate', newName], callEnv, 60000);
-      const detail = lastNonEmptyLine(termRes.stderr) || lastNonEmptyLine(termRes.stdout) || 'Could not remove the old mirror';
-      return { ok: false, message: detail };
-    }
-    if (!current.paused) {
-      const resumeRes = await exec(mg, ['sync', 'resume', newName], callEnv, 60000);
-      if (resumeRes.code !== 0) {
-        const detail = lastNonEmptyLine(resumeRes.stderr) || lastNonEmptyLine(resumeRes.stdout) || 'Could not resume the new mirror';
-        return { ok: false, message: detail };
-      }
-    }
-    return { ok: true, message: 'Excludes saved. Files already copied here are not deleted.' };
+    const newName = deriveName(current.target, current.remotePath, current.localPath, patterns, name);
+    return replaceSession({
+      current,
+      newName,
+      remotePath: current.remotePath,
+      patterns: effectivePatterns,
+      successMessage: 'Excludes saved. Files already copied here are not deleted.',
+    });
   };
 
   const retarget = async (input: { name: string; remotePath: string }): Promise<MirrorResult> => {

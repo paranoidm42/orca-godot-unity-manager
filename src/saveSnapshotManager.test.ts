@@ -514,7 +514,8 @@ for (const config of CONFIGS) {
     env.fs.realpaths.set(norm(linkPath), escape)
 
     const result = restoreSnapshot(env.ctx, snapId, 'overwrite', 2)
-    assert.equal(result.ok, true)
+    assert.equal(result.ok, false)
+    assert.match(result.message, /link\.cfg/)
     assert.equal(result.restored, 0)
     assert.deepEqual(result.skipped, ['link.cfg'])
     assert.equal(env.fs.readText(linkPath), 'target')
@@ -572,7 +573,9 @@ for (const config of CONFIGS) {
     assert.equal(empty.message, 'No files selected.')
 
     const result = freshRun(env.ctx, ['save1.cfg', 'missing.cfg', 'logs/run.log'], 2000)
-    assert.equal(result.ok, true)
+    assert.equal(result.ok, false)
+    assert.match(result.message, /missing\.cfg/)
+    assert.match(result.message, /logs\/run\.log/)
     assert.equal(result.removed, 1)
     assert.ok(result.safetyId)
     assert.deepEqual(result.skipped.slice().sort(), ['logs/run.log', 'missing.cfg'].sort())

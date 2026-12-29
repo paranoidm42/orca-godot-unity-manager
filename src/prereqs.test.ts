@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 import { createPrereqs } from './prereqs.ts';
 
 interface ExecResult {
@@ -333,6 +334,9 @@ test('install mutagen on win32 downloads and extracts into temp home', async () 
   try {
     const exec = makeExec((file, args) => {
       if (file === 'curl.exe') {
+        const outIndex = args.indexOf('-o');
+        const zipPath = outIndex >= 0 ? args[outIndex + 1] : '';
+        if (zipPath) { mkdirSync(join(zipPath, '..'), { recursive: true }); writeFileSync(zipPath, 'fake-zip'); }
         return { code: 0, stdout: '', stderr: '' };
       }
       if (file === 'tar') {
@@ -356,6 +360,7 @@ test('install mutagen on win32 downloads and extracts into temp home', async () 
       exec,
       detect,
       exists: existsSync,
+      mutagenZipSha256: createHash('sha256').update('fake-zip').digest('hex'),
     });
 
     const res = await prereqs.install('mutagen');
@@ -367,6 +372,32 @@ test('install mutagen on win32 downloads and extracts into temp home', async () 
     assert.ok(joined.includes('v0.18.1'));
     assert.ok(joined.includes('mutagen_windows_amd64_v0.18.1.zip'));
     assert.ok(joined.includes('https://github.com/mutagen-io/mutagen/releases/download/'));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('install mutagen deletes zip and fails when SHA-256 does not match', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'prereqs-test-'));
+  try {
+    const exec = makeExec((file, args) => {
+      if (file === 'curl.exe') {
+        const outIndex = args.indexOf('-o');
+        const zipPath = outIndex >= 0 ? args[outIndex + 1] : '';
+        if (zipPath) writeFileSync(zipPath, 'tampered-zip');
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      return { code: -1, stdout: '', stderr: '' };
+    });
+    const prereqs = createPrereqs({
+      env: {}, home, platform: 'win32', exec,
+      detect: async () => ({}), exists: existsSync,
+    });
+    const res = await prereqs.install('mutagen');
+    assert.equal(res.ok, false);
+    assert.equal(res.message, 'The Mutagen download could not be verified and was deleted. Try again.');
+    assert.equal(existsSync(join(home, '.godot-builder', 'mutagen', 'mutagen-download.zip')), false);
+    assert.equal(exec.calls.some((c) => c.file === 'tar'), false);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

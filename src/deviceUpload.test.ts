@@ -437,3 +437,25 @@ test('findLocalFiles finds nested file and skips node_modules', async () => {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('createDeviceUpload removes tmpRoot entries older than a day on creation', async () => {
+  const tmpRoot = await mkdtemp(join(tmpdir(), 'upl-prune-'));
+  try {
+    const oldDir = join(tmpRoot, 'oldupload');
+    const freshDir = join(tmpRoot, 'freshupload');
+    await mkdir(oldDir, { recursive: true });
+    await mkdir(freshDir, { recursive: true });
+    const twoDaysAgo = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+    await utimes(oldDir, twoDaysAgo, twoDaysAgo);
+    const adb = async (): Promise<UploadCmdResult> => ({ code: 0, stdout: '', stderr: '' });
+    createDeviceUpload({ adb, tmpRoot });
+    for (let i = 0; i < 50; i++) {
+      try { await stat(oldDir); } catch { break; }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    await assert.rejects(stat(oldDir));
+    await stat(freshDir);
+  } finally {
+    await rm(tmpRoot, { recursive: true, force: true });
+  }
+});

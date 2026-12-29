@@ -246,8 +246,8 @@ declare module 'orca' {
     'game.inspect': { output: GodotProjectState }
     'game.run': { input: { mode: 'gles3' | 'vulkan' | 'editor' | 'import' }; output: OperationResult }
     'godot.autoImport': { input: { enabled?: boolean }; output: { enabled: boolean } }
+    'project.trust': { input: { trusted?: boolean }; output: { state: 'ask' | 'trusted' | 'declined' } }
     'game.restartGodot': { output: OperationResult }
-    'game.restartGles3': { output: OperationResult }
     'game.freshRun': { input: { confirmed: boolean; files: string[] }; output: SaveResult }
     'game.test': { input: { suite: string }; output: OperationResult }
     'game.stop': { input: { id: string }; output: OperationResult }

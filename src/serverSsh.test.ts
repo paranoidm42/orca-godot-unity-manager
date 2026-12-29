@@ -219,3 +219,71 @@ test('jump host writes ProxyJump alias even without port or key; bad jump reject
     assert.ok(readFileSync(path.join(home, '.ssh', 'config'), 'utf8').includes('ProxyJump dev@bastion.example'));
   } finally { cleanup(); }
 });
+
+test('connect: hosts slugifying to one alias do not overwrite each other', async () => {
+  const { home, cleanup } = makeHome();
+  try {
+    const { exec } = fakeExec((file, args) => {
+      const cmd = args[args.length - 1];
+      if (cmd === 'uname -s') return { code: 0, stdout: 'Linux\n' };
+      return { code: 0, stdout: '/home/remoteuser\n' };
+    });
+    const s = createServerSsh(deps(exec, home));
+    const r1 = await s.connect({ host: 'user@a-b.example', port: '2222' });
+    const r2 = await s.connect({ host: 'user@a.b-example', port: '2222' });
+    assert.equal(r1.ok, true); assert.equal(r2.ok, true);
+    assert.notEqual(r2.target, r1.target);
+    assert.match(r2.target, /^gb-.+-[0-9a-f]{6}$/);
+    const cfg = readFileSync(path.join(home, '.ssh', 'config'), 'utf8');
+    assert.ok(cfg.includes('HostName a-b.example'));
+    assert.ok(cfg.includes('HostName a.b-example'));
+    assert.equal(cfg.split(`
+Host ${r1.target}
+`).length - 1, 1);
+    const r3 = await s.connect({ host: 'user@a-b.example', port: '2222' });
+    assert.equal(r3.target, r1.target);
+    const cfg2 = readFileSync(path.join(home, '.ssh', 'config'), 'utf8');
+    assert.ok(cfg2.includes('HostName a-b.example'));
+    assert.ok(cfg2.includes('HostName a.b-example'));
+  } finally { cleanup(); }
+});
+
+test('connect: marker search matches whole line (gb-x does not match gb-x-2222 block)', async () => {
+  const { home, cleanup } = makeHome();
+  try {
+    const keyPath = path.join(home, 'id_ed25519');
+    writeFileSync(keyPath, 'key');
+    mkdirSync(path.join(home, '.ssh'), { recursive: true });
+    writeFileSync(path.join(home, '.ssh', 'config'),
+      '# >>> godot-builder alias gb-x-2222\nHost gb-x-2222\n  HostName other.example\n  Port 2222\n# <<< godot-builder alias gb-x-2222\n');
+    const { exec } = fakeExec((file, args) => {
+      const cmd = args[args.length - 1];
+      if (cmd === 'uname -s') return { code: 0, stdout: 'Linux\n' };
+      return { code: 0, stdout: '/home/remoteuser\n' };
+    });
+    const s = createServerSsh(deps(exec, home));
+    const r = await s.connect({ host: 'x', key: keyPath });
+    assert.equal(r.ok, true);
+    assert.equal(r.target, 'gb-x');
+    const cfg = readFileSync(path.join(home, '.ssh', 'config'), 'utf8');
+    assert.ok(cfg.includes('HostName other.example'));
+    assert.ok(cfg.includes('\nHost gb-x\n'));
+    assert.ok(cfg.includes('# >>> godot-builder alias gb-x-2222'));
+    assert.ok(cfg.includes('# >>> godot-builder alias gb-x\n'));
+  } finally { cleanup(); }
+});
+
+test('connect: the previous ssh config is kept as a copy, and nothing is written when nothing changed', async () => {
+  const { home, cleanup } = makeHome();
+  try {
+    const cfg = path.join(home, '.ssh', 'config');
+    mkdirSync(path.dirname(cfg), { recursive: true });
+    writeFileSync(cfg, 'Host mine\n  HostName own.example\n');
+    const { exec } = fakeExec(() => ({ code: 0, stdout: 'Linux\n' }));
+    const s = createServerSsh(deps(exec, home));
+    await s.connect({ host: 'user@host.example', port: '2222' });
+    await s.connect({ host: 'user@host.example', port: '2222' });
+    assert.match(readFileSync(cfg, 'utf8'), /own\.example[\s\S]*HostName host\.example/);
+    assert.equal(readFileSync(`${cfg}.godot-builder-backup`, 'utf8'), 'Host mine\n  HostName own.example\n');
+  } finally { cleanup(); }
+});

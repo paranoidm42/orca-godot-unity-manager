@@ -14,6 +14,7 @@ export interface AutoImportDeps {
   activeGodotRoot(): Promise<string>
   executable(): Promise<string>
   isBusy(root: string): Promise<boolean>
+  isTrusted?(root: string): Promise<boolean>
   startImport(root: string, exe: string): Promise<unknown>
   intervalMs?: number
 }
@@ -55,6 +56,10 @@ export function createAutoImport(deps: AutoImportDeps): AutoImport {
     }
     const exe = await deps.executable()
     if (!exe) {
+      previous = null
+      return false
+    }
+    if (deps.isTrusted && !(await deps.isTrusted(root))) {
       previous = null
       return false
     }

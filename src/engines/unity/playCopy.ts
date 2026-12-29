@@ -7,7 +7,6 @@ export const PLAY_COPY_DIRS = ['Assets', 'Packages', 'ProjectSettings'] as const
 export const PLAY_COPY_CONCURRENCY = 32
 export const PLAY_IDLE_SCRIPT_REL = 'Assets/Editor/OrcaPlayIdle.cs'
 export const PLAY_IDLE_KEEPALIVE_FILE = 'keepalive'
-export const PLAY_IDLE_TIMEOUT_MS = 10 * 60_000
 // Batchmode-only idle closer written into every play copy. It is never in the
 // sync index, so sync never deletes it; play/prepare touch <copyDir>/keepalive.
 export const ORCA_PLAY_IDLE_CS = `using System;

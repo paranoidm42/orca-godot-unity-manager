@@ -84,17 +84,6 @@ test('list includes a connected USB phone', async () => {
   ] });
 });
 
-test('savePair saves a successful pair at the mDNS connect port, not the pairing port', async () => {
-  const { mdns } = await adbFixture();
-  const { phones, store } = setup({
-    adb: (a) => a[0] === 'mdns' ? { code: 0, stdout: mdns, stderr: '' } : { code: 0, stdout: 'Phone X\n', stderr: '' },
-  });
-  const r = await phones.savePair('192.168.1.13:40001', { ok: true, message: 'paired' });
-  assert.equal(r.ok, true);
-  assert.equal(r.serial, '192.168.1.13:40049');
-  assert.deepEqual(store.get('savedPhones'), [{ address: '192.168.1.13:40049', name: 'Phone X', id: '33334444' }]);
-});
-
 test('connect falls back to mdns port and updates entry', async () => {
   const { phones, store, calls } = setup({
     stored: [{ address: '192.168.1.20:40123', name: 'Pixel 8' }],

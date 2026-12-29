@@ -7,6 +7,20 @@
   var sshHost = '', sshPort = '', sshKey = '', folderValue = '', localValue = '', modeValue = 'one-way';
   var addExpanded = true, addExcludeValue = '', expanded = true;
   var conn = null, connecting = false;
+  var pickedParent = '', copying = false;
+  function lastSegment(p) { var t = String(p || '').replace(/[\\/]+$/, ''); var parts = t.split(/[\\/]/); return parts.length ? parts[parts.length - 1] : ''; }
+  function deriveLocal(parent, folder) {
+    var seg = lastSegment(folder);
+    var base = String(parent || '').replace(/[\\/]+$/, '');
+    if (!seg || !base) return String(parent || '');
+    if (lastSegment(base).toLowerCase() === seg.toLowerCase()) return String(parent || '');
+    var sep = parent.indexOf('\\') >= 0 ? '\\' : '/';
+    return base + sep + seg;
+  }
+  function recomputeLocal() {
+    if (!pickedParent) return;
+    localValue = deriveLocal(pickedParent, folderValue.trim());
+  }
   var browser = { open: false, loading: false, path: '', parent: '', isProject: false, entries: [], error: '' };
   function render() {
     if (!containerEl) return;
@@ -84,7 +98,7 @@ if (hosts.length) {
 }
 h += '</div>';
 
-    if (busy || message) h += '<div class="gb-hint">' + (busy ? 'Working\u2026' : GB.esc(message)) + '</div>';
+    if (busy || message) h += '<div class="gb-hint">' + (busy ? (copying ? 'Copying files. The project opens when done.' : 'Working\u2026') : GB.esc(message)) + '</div>';
     GB.setHtml(containerEl, h);
     if (showAdd && GB.serverForm) {
       var sfe = containerEl.querySelector('[data-role="server-form"]');
@@ -273,7 +287,7 @@ h += '</div>';
     }
     if (action === 'browse-use') {
       var up = btn.getAttribute('data-path') || '';
-      folderValue = up;
+      folderValue = up; recomputeLocal();
       browser.open = false;
       saveDraft();
       render();
@@ -283,7 +297,7 @@ h += '</div>';
       (async function () {
         try {
           var res = await GB.rpc('game.pickFolder', undefined, 120000);
-          if (res && res.ok && res.path) { localValue = res.path; saveDraft(); render(); }
+          if (res && res.ok && res.path) { pickedParent = res.path; recomputeLocal(); saveDraft(); render(); }
         } catch (e2) {
           message = GB.errorText(e2);
           render();
@@ -303,10 +317,25 @@ h += '</div>';
         if (ex) data.exclude = ex;
         var res = await GB.rpc('mirror.add', Object.assign({ mode: modeValue }, data), 120000);
         var addedLocal = (res && (res.localPath || (res.mirror && res.mirror.localPath) || '')) || local;
-        if (res && res.ok) { folderValue = ''; localValue = ''; addExcludeValue = ''; browser.open = false; saveDraft(); }
+        if (res && res.ok) { folderValue = ''; localValue = ''; pickedParent = ''; addExcludeValue = ''; browser.open = false; saveDraft(); }
         await refreshHosts();
         if (GB.mirrorMenu && GB.mirrorMenu.refresh) await GB.mirrorMenu.refresh();
-        if (res && res.ok && addedLocal) await GB.actions.selectProject(addedLocal);
+        if (res && res.ok && addedLocal) {
+          copying = true; render();
+          var deadline = Date.now() + 15 * 60 * 1000, stopMsg = '';
+          while (Date.now() < deadline) {
+            await new Promise(function (r) { setTimeout(r, 2000); });
+            var lst = await GB.rpc('mirror.list', undefined, 60000).catch(function () { return null; }); // one failed check must not end the wait
+            var ent = null, ms = (lst && lst.mirrors) || [];
+            for (var mi = 0; mi < ms.length; mi++) if (ms[mi] && ms[mi].localPath === addedLocal) { ent = ms[mi]; break; }
+            if (ent && ent.ready === true && ent.status === 'watching') { stopMsg = 'Copied. The folder stays in sync.'; await GB.actions.selectProject(addedLocal); break; }
+            if (ent && (ent.paused || ent.status === 'paused')) { stopMsg = 'Sync paused. The project was not opened.'; break; }
+            if (ent && (ent.error || ent.status === 'error')) { stopMsg = ent.error || 'Mirror failed. The project was not opened.'; break; }
+          }
+          copying = false; render();
+          if (stopMsg) return stopMsg;
+          if (Date.now() >= deadline) return 'Copying timed out after 15 minutes. The project was not opened.';
+        }
         return (res && res.message) || 'Mirrored';
       });
       return;
@@ -325,9 +354,9 @@ h += '</div>';
         if (label === 'Mirror server') { sshHost = t.value; conn = null; browser.open = false; }
         else if (label === 'SSH port') { sshPort = t.value; conn = null; browser.open = false; }
         else if (label === 'SSH key') { sshKey = t.value; conn = null; browser.open = false; }
-        else if (label === 'Server folder') folderValue = t.value;
+        else if (label === 'Server folder') { folderValue = t.value; recomputeLocal(); var li = el.querySelectorAll ? el.querySelectorAll('input') : []; for (var liI = 0; liI < (li ? li.length : 0); liI++) { if (li[liI].getAttribute && li[liI].getAttribute('aria-label') === 'Local folder') li[liI].value = localValue; } }
         else if (label === 'Exclude') addExcludeValue = t.value;
-        else if (label === 'Local folder') localValue = t.value;
+        else if (label === 'Local folder') { localValue = t.value; pickedParent = ''; }
         else if (label === 'Sync mode') modeValue = t.value;
         else return;
         saveDraft();

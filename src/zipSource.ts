@@ -315,7 +315,3 @@ export async function listZipEntries(source: ZipByteSource | string, opts: { sig
   const src = typeof source === 'string' ? zipSourceFromPathOrUrl(source, opts.fetchFn) : source;
   return (await ZipArchive.open(src, opts)).list();
 }
-export async function extractZip(source: ZipByteSource | string, destDir: string, opts: ExtractOptions & { filter?: (name: string) => boolean; fetchFn?: FetchLike } = {}): Promise<string[]> {
-  const src = typeof source === 'string' ? zipSourceFromPathOrUrl(source, opts.fetchFn) : source;
-  return (await ZipArchive.open(src, opts)).extractAll(destDir, opts);
-}

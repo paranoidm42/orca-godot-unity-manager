@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import { CANCELLABLE_WORK, cancelWork, isCancellableWork, registerChild, runWithWorkScope } from './workScope'
-import { run } from './worker'
+import { deactivate, run } from './worker'
 
 const LONG_CHILD = 'setTimeout(() => {}, 30000)'
 
@@ -115,4 +115,27 @@ test('workScope: cancel on win32 kills the grandchild tree (taskkill /T first)',
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('deactivate kills run() children started outside any work scope', async () => {
+  let started!: () => void
+  const running = run(process.execPath, ['-e', LONG_CHILD], undefined, 30000)
+  started = () => {}
+  void started
+  await deactivate()
+  const result = await running
+  assert.equal(result.code, -1)
+})
+
+test('killAllRegisteredChildren skips excluded (owned) children', async () => {
+  const { killAllRegisteredChildren } = await import('./workScope')
+  const killed: string[] = []
+  const owned = new EventEmitter() as EventEmitter & { kill: () => boolean }
+  owned.kill = () => { killed.push('owned'); return true }
+  const other = new EventEmitter() as EventEmitter & { kill: () => boolean }
+  other.kill = () => { killed.push('other'); queueMicrotask(() => other.emit('close')); return true }
+  registerChild(owned); registerChild(other)
+  const count = killAllRegisteredChildren(new Set([owned]))
+  assert.equal(count, 1)
+  assert.deepEqual(killed, ['other'])
 })

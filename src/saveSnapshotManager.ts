@@ -318,9 +318,10 @@ export function restoreSnapshot(
   }
 
   const safetyNote = safetyId ? ` Safety snapshot: ${safetyId}.` : ''
+  const skippedNote = skipped.length > 0 ? ` Skipped ${skipped.length} file(s): ${skipped.join(', ')}.` : ''
   return {
-    ok: true,
-    message: `Restored ${restored} file(s), removed ${removed} file(s).${safetyNote}`,
+    ok: skipped.length === 0,
+    message: `Restored ${restored} file(s), removed ${removed} file(s).${safetyNote}${skippedNote}`,
     safetyId,
     restored,
     removed,
@@ -354,7 +355,7 @@ export function freshRun(
   }
 
   if (selected.length === 0) {
-    return { ok: true, message: 'No files removed.', safetyId: '', removed: 0, skipped }
+    return { ok: skipped.length === 0, message: skipped.length > 0 ? `No files removed. Skipped ${skipped.length} file(s): ${skipped.join(', ')}.` : 'No files removed.', safetyId: '', removed: 0, skipped }
   }
 
   const safety = createSnapshot(ctx, {
@@ -364,12 +365,13 @@ export function freshRun(
     files: selected
   })
   if (!safety.manifest || safety.error || safety.skipped.length > 0) {
+    const allSkipped = [...skipped, ...safety.skipped]
     return {
       ok: false,
-      message: `Safety backup incomplete, nothing changed: ${safety.error || safety.skipped.join(', ') || 'unknown error'}`,
+      message: `Safety backup incomplete, nothing changed: ${safety.error || safety.skipped.join(', ') || 'unknown error'}${skipped.length > 0 ? `. Skipped ${skipped.length} file(s): ${skipped.join(', ')}.` : ''}`,
       safetyId: '',
       removed: 0,
-      skipped
+      skipped: allSkipped
     }
   }
 
@@ -390,8 +392,8 @@ export function freshRun(
   }
 
   return {
-    ok: true,
-    message: `Removed ${removed} file(s). Safety snapshot: ${safetyId}.`,
+    ok: skipped.length === 0,
+    message: `Removed ${removed} file(s). Safety snapshot: ${safetyId}.${skipped.length > 0 ? ` Skipped ${skipped.length} file(s): ${skipped.join(', ')}.` : ''}`,
     safetyId,
     removed,
     skipped

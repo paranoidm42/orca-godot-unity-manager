@@ -87,7 +87,7 @@ The visible plugin and panel title are **Godot/Unity Manager**; the stable plugi
 
 ## File scan before Play (Godot)
 
-Godot must import new or changed assets before the game runs. Play now does this only when something that matters changed since the last scan: a file was added, removed or renamed, an imported asset changed, or a script's `class_name`/`extends` line changed. Edits inside a script or scene do not need it. **Auto scan changed files** runs the same scan in the background once files have been unchanged for about a minute, while no Godot is running for the project. **Project check > Scan files now** scans at once.
+Godot must import new or changed assets before the game runs. Play now does this only when something that matters changed since the last scan: a file was added, removed or renamed, an imported asset changed, or a script's `class_name`/`extends` line changed. Edits inside a script or scene do not need it. **Auto scan changed files** runs the same scan in the background once files have been unchanged for about a minute, while no Godot is running for the project. Opening a project with Godot runs the editor plugins inside it, so a new project is asked about once (**Trust** or **Not now**) before this scan touches it; pressing Play, a test or a build also counts as trust. **Project check > Scan files now** scans at once.
 
 ## Agent skill
 

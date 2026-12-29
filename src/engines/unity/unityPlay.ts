@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { playCopyDir, syncPlayCopy, touchPlayKeepalive, type PlayCopyResult } from './playCopy'
 import { createUnityEditor, UNITY_PLAY_EDITOR_KEY, type UnityEditor } from './unityEditor'
@@ -75,6 +75,8 @@ export interface UnityPlayDeps {
   touchKeepalive?(copyDir: string): void | Promise<void>
   readState?(copyDir: string): UnityPlayState | null
   writeState?(copyDir: string, state: UnityPlayState): void | Promise<void>
+  /** Swap build-next into build. */
+  swapBuild?(copyDir: string, nextDir: string, buildDir: string): Promise<void> | void
 }
 
 export interface UnityPlay {
@@ -155,7 +157,10 @@ export function createUnityPlay(deps: UnityPlayDeps = {}): UnityPlay {
   let job: UnityPlayJob = idleJob()
   let generation = 0
   let game: PlayLaunchHandle | null = null
-  let inFlight: { root: string; withRun: boolean; gen: number; promise: Promise<UnityPlayJob> } | null = null
+  let inFlight: { root: string; withRun: boolean; gen: number; background: boolean; promise: Promise<UnityPlayJob> } | null = null
+  // A successfully built build-next awaiting the next Play. Cleared on any
+  // failure, cancellation, stop, or newer flow, so it can never launch stale.
+  let nextReady: { root: string; gen: number; buildTimeMs: number } | null = null
 
   const cancelled = (gen: number) => gen !== generation
 
@@ -196,8 +201,49 @@ export function createUnityPlay(deps: UnityPlayDeps = {}): UnityPlay {
 
   function fail(gen: number, message: string, errors: string[]): UnityPlayJob {
     if (cancelled(gen)) return { ...job }
+    nextReady = null
     job = { ...job, phase: 'failed', running: false, finishedAt: now(), ok: false, message, errors }
     return { ...job }
+  }
+
+  // Background build failed/cancelled: the running game keeps phase 'run';
+  // only the (never-to-launch) build-next is discarded.
+  function failBackground(gen: number, message: string, errors: string[]): UnityPlayJob {
+    if (cancelled(gen)) { nextReady = null; return { ...job } }
+    nextReady = null
+    job = { ...job, phase: 'run', ok: false, message, errors }
+    return { ...job }
+  }
+
+  const customSwap = deps.swapBuild
+
+  async function defaultSwap(nextDir: string, buildDir: string): Promise<void> {
+    const staleDir = `${buildDir}-stale`
+    if (existsSync(staleDir)) rmSync(staleDir, { recursive: true, force: true })
+    if (existsSync(buildDir)) renameSync(buildDir, staleDir)
+    renameSync(nextDir, buildDir)
+    if (existsSync(staleDir)) rmSync(staleDir, { recursive: true, force: true })
+  }
+
+  // Swap build-next into build, retrying while the old game/files lock it (5 s budget).
+  async function swapNextIntoBuild(copyDir: string): Promise<boolean> {
+    const nextDir = join(copyDir, 'build-next')
+    const buildDir = join(copyDir, 'build')
+    if (!customSwap) {
+      // A missing build-next is a failure, never a silent success.
+      if (!existsSync(join(nextDir, 'game.exe')) && !exeExists(join(nextDir, 'game.exe'))) return false
+    }
+    let waited = 0
+    for (;;) {
+      try {
+        if (customSwap) await customSwap(copyDir, nextDir, buildDir)
+        else await defaultSwap(nextDir, buildDir)
+        return true
+      } catch {
+        if (waited >= 5000) return false
+        await delay(100); waited += 100
+      }
+    }
   }
 
   async function launchGame(gen: number): Promise<UnityPlayJob> {
@@ -211,24 +257,37 @@ export function createUnityPlay(deps: UnityPlayDeps = {}): UnityPlay {
     job = { ...job, running: true, ok: true, message: 'Game running.' }
     const launched = game
     void Promise.resolve(launched.exited).then(() => {
-      if (game === launched && !cancelled(gen) && job.phase === 'run') {
+      // Rely on game===launched only: a background prepare bumps generation,
+      // which must not break this handler.
+      if (game === launched) {
         game = null
-        job = { ...job, running: false, finishedAt: now(), ok: true, message: 'Game closed.' }
+        if (job.phase === 'run') {
+          job = { ...job, running: false, finishedAt: now(), ok: true, message: 'Game closed.' }
+        }
       }
     }).catch(() => {})
     return { ...job }
   }
 
-  async function runFlow(rootRaw: string, gen: number, withRun: boolean, orientation: PlayOrientation | null = null): Promise<UnityPlayJob> {
+  async function runFlow(rootRaw: string, gen: number, withRun: boolean, orientation: PlayOrientation | null = null, background = false): Promise<UnityPlayJob> {
     const root = (rootRaw ?? '').trim()
     const copyDir = copyDirOf(root)
     const projectPath = join(copyDir, 'project')
     const exePath = join(copyDir, 'build', 'game.exe')
-    job = {
-      orientation,
-      root, copyDir, projectPath, exePath, phase: 'sync', running: true,
-      startedAt: now(), finishedAt: 0, firstTime: false, expectedMs: 0, ok: false,
-      message: 'Syncing project copy…', errors: [],
+    const buildExePath = background ? join(copyDir, 'build-next', 'game.exe') : exePath
+    const failFlow = (message: string, errors: string[]): UnityPlayJob =>
+      background ? failBackground(gen, message, errors) : fail(gen, message, errors)
+    if (background) {
+      nextReady = null
+      job = { ...job, root, copyDir, projectPath, exePath, phase: 'run', running: true, message: 'Preparing next build…', errors: [] }
+    } else {
+      nextReady = null
+      job = {
+        orientation,
+        root, copyDir, projectPath, exePath, phase: 'sync', running: true,
+        startedAt: now(), finishedAt: 0, firstTime: false, expectedMs: 0, ok: false,
+        message: 'Syncing project copy…', errors: [],
+      }
     }
 
     try {
@@ -241,32 +300,38 @@ export function createUnityPlay(deps: UnityPlayDeps = {}): UnityPlay {
       const changed = synced.changed + synced.removed
       const canSkip = changed === 0 && state?.builtOk === true && exeOk
 
+      if (background && canSkip) {
+        nextReady = null
+        job = { ...job, phase: 'run', running: game !== null, ok: true, message: 'Game running.', errors: [] }
+        return { ...job }
+      }
       if (!canSkip) {
         // Persist builtOk=false BEFORE building so a cancelled/failed build
         // can never launch the previous (stale) game on the next play.
+        // Background builds write it too; builtOk:true waits until the swap.
         if (changed > 0 || !exeOk || synced.first || !state?.builtOk) {
           await writeState(copyDir, { builtOk: false, buildTimeMs: state?.buildTimeMs ?? 0 })
         }
 
-        job = { ...job, phase: 'unity', message: 'Starting Unity Editor…' }
+        job = { ...job, phase: background ? 'run' : 'unity', message: background ? 'Preparing next build…' : 'Starting Unity Editor…' }
         const ed = await ensureEditor(projectPath, gen)
-        if (cancelled(gen)) return { ...job }
-        if (!ed.ok) return fail(gen, ed.message, ed.errors.length ? ed.errors : [ed.message])
+        if (cancelled(gen)) { if (background) nextReady = null; return { ...job } }
+        if (!ed.ok) return failFlow(ed.message, ed.errors.length ? ed.errors : [ed.message])
 
-        job = { ...job, phase: 'build', message: 'Building game…' }
-        if (!deps.cli) return fail(gen, 'Unity CLI is not available.', ['Unity CLI is not available.'])
+        job = { ...job, phase: background ? 'run' : 'build', message: background ? 'Preparing next build…' : 'Building game…' }
+        if (!deps.cli) return failFlow('Unity CLI is not available.', ['Unity CLI is not available.'])
         keepWarm(copyDir) // right before the build command; non-blocking
         const buildStartedAt = now()
         const started = await deps.cli.call([
           'command', 'build', 'run',
           '--target', 'StandaloneWindows64',
-          '--output-path', exePath,
+          '--output-path', buildExePath,
           '--options', '["Development"]',
           '--confirm', 'true',
           '--project-path', projectPath,
         ])
         if (cancelled(gen)) return { ...job }
-        if (!started.ok) return fail(gen, started.message ?? 'Build failed to start.', resultErrors(started, 'Build failed to start.'))
+        if (!started.ok) return failFlow(started.message ?? 'Build failed to start.', resultErrors(started, 'Build failed to start.'))
         const buildId = (started.data as UnityBuildStatus | null)?.buildId
         // `command build run` returns {status:'queued', buildId}: poll the exact
         // `command build status` until OUR buildId completes. A failed status
@@ -280,7 +345,7 @@ export function createUnityPlay(deps: UnityPlayDeps = {}): UnityPlay {
           if (cancelled(gen)) return { ...job }
           if (!st.ok) {
             failures++
-            if (failures > 10) return fail(gen, st.message ?? 'Build failed.', resultErrors(st, 'Build failed.'))
+            if (failures > 10) return failFlow(st.message ?? 'Build failed.', resultErrors(st, 'Build failed.'))
             continue
           }
           failures = 0
@@ -290,33 +355,69 @@ export function createUnityPlay(deps: UnityPlayDeps = {}): UnityPlay {
           const errors = (data.errors ?? []).map(formatBuildError).filter(Boolean)
           if (data.result === 'Succeeded' && !data.failed) {
             const buildTimeMs = data.buildTimeMs ?? (now() - buildStartedAt)
-            await writeState(copyDir, { builtOk: true, buildTimeMs })
+            if (background) {
+              nextReady = { root, gen, buildTimeMs }
+            } else {
+              await writeState(copyDir, { builtOk: true, buildTimeMs })
+            }
             keepWarm(copyDir)
             job = { ...job, expectedMs: buildTimeMs }
             break
           }
           const errs = errors.length ? errors : [`Build ${data.result ?? 'failed'}.`]
-          return fail(gen, errs[0], errs)
+          return failFlow(errs[0], errs)
         }
       }
 
       if (!withRun) {
+        if (background) {
+          job = { ...job, phase: 'run', running: game !== null, ok: true, message: 'Next build ready.', errors: [] }
+          return { ...job }
+        }
         job = { ...job, phase: 'ready', running: false, finishedAt: now(), ok: true, message: 'Ready to play.' }
         return { ...job }
       }
       return launchGame(gen)
     } catch (e) {
-      if (cancelled(gen)) return { ...job }
-      return fail(gen, errMsg(e), [errMsg(e)])
+      if (cancelled(gen)) { if (background) nextReady = null; return { ...job } }
+      return failFlow(errMsg(e), [errMsg(e)])
     }
   }
 
-  function startFlow(root: string, withRun: boolean, orientation: PlayOrientation | null = null): Promise<UnityPlayJob> {
+  function startFlow(root: string, withRun: boolean, orientation: PlayOrientation | null = null, background = false): Promise<UnityPlayJob> {
     const gen = ++generation
-    const promise = runFlow(root, gen, withRun, orientation)
-    inFlight = { root, withRun, gen, promise }
+    const promise = runFlow(root, gen, withRun, orientation, background)
+    inFlight = { root, withRun, gen, background, promise }
     void promise.finally(() => { if (inFlight?.gen === gen) inFlight = null }).catch(() => {})
     return promise
+  }
+
+  // Close the running game, swap build-next into build, then launch it.
+  async function launchNext(root: string, gen: number, orientation?: PlayOrientation | null): Promise<UnityPlayJob> {
+    const copyDir = copyDirOf(root)
+    await closeGame()
+    if (cancelled(gen)) return { ...job }
+    if (!(await swapNextIntoBuild(copyDir))) {
+      nextReady = null
+      return fail(gen, 'Could not replace the previous build (files locked).', ['Could not replace the previous build (files locked).'])
+    }
+    if (cancelled(gen)) return { ...job }
+    const ready = nextReady; nextReady = null
+    await writeState(copyDir, { builtOk: true, buildTimeMs: ready?.buildTimeMs ?? job.expectedMs })
+    job = {
+      ...job, orientation: orientation === 'portrait' || orientation === 'landscape' ? orientation : job.orientation,
+      root, copyDir, projectPath: join(copyDir, 'project'), exePath: join(copyDir, 'build', 'game.exe'),
+    }
+    return launchGame(gen)
+  }
+
+  // play() syncs first: a ready build-next is used only when this sync changed nothing.
+  async function syncUnchanged(root: string, copyDir: string): Promise<boolean> {
+    try {
+      const s = await sync(root, copyDir)
+      keepWarm(copyDir)
+      return s.changed + s.removed === 0
+    } catch { return false }
   }
 
   async function play(rootRaw: string, orientation?: PlayOrientation | null): Promise<UnityPlayJob> {
@@ -330,9 +431,30 @@ export function createUnityPlay(deps: UnityPlayDeps = {}): UnityPlay {
       const joined = inFlight
       const done = await joined.promise
       if (joined.withRun) return { ...job }
-      if (cancelled(joined.gen) || !done.ok) return { ...job }
-      if (job.phase !== 'ready') return { ...job }
-      return launchGame(joined.gen)
+      if (cancelled(joined.gen)) return { ...job }
+      if (joined.background) {
+        if (!nextReady || nextReady.root !== root || nextReady.gen !== joined.gen) {
+          // Failed/cancelled build-next never launches; fall through to a fresh normal flow.
+          if (joined.gen !== generation) return { ...job }
+        } else if (await syncUnchanged(root, copyDirOf(root)) && !cancelled(joined.gen)) {
+          return launchNext(root, joined.gen, orientation)
+        } else {
+          nextReady = null // outdated: edits landed after the background sync
+        }
+      } else {
+        if (!done.ok) return { ...job }
+        if (job.phase !== 'ready') return { ...job }
+        return launchGame(joined.gen)
+      }
+    }
+    // A completed background build for this root: sync first, then swap and
+    // launch without rebuilding only when that sync changed nothing.
+    if (nextReady && nextReady.root === root && !cancelled(nextReady.gen)) {
+      const ready = nextReady
+      if (await syncUnchanged(root, copyDirOf(root)) && !cancelled(ready.gen)) {
+        return launchNext(root, ready.gen, orientation)
+      }
+      nextReady = null // outdated build-next never launches
     }
     // A second play (different root, or a finished run) restarts: close the game only.
     await closeGame()
@@ -349,8 +471,9 @@ export function createUnityPlay(deps: UnityPlayDeps = {}): UnityPlay {
       await inFlight.promise
       return { ...job }
     }
-    // Never close a game someone is playing; its files are locked anyway. The next Play prepares it.
-    if (game) return { ...job }
+    // While a game runs, build into build-next in the background (job stays 'run');
+    // the next Play swaps it in. Never close the game being played.
+    if (game) return startFlow(root, false, null, true)
     return startFlow(root, false)
   }
 
@@ -358,6 +481,7 @@ export function createUnityPlay(deps: UnityPlayDeps = {}): UnityPlay {
     // Cancel at any phase and close the game; the Editor stays warm.
     generation++
     inFlight = null
+    nextReady = null
     await closeGame()
     job = { ...job, phase: 'stopped', running: false, finishedAt: now(), ok: false, message: 'Stopped.' }
     return { ok: true, message: 'Stopped.' }

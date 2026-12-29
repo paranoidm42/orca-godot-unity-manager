@@ -26,6 +26,7 @@ import {
   resolveGodotExecutable,
   reserveOutputSlot,
   run,
+  saveBlocker,
   SCREENSHOT_TIMEOUT_MS,
 } from './worker'
 import { appendFpsSample, parseGodotPerfFps, shouldSampleFps } from './performance'
@@ -36,6 +37,39 @@ const WEB_DIR = join('build', 'web') // default Web output folder (project setti
 const TEST_APPDATA = mkdtempSync(join(tmpdir(), 'game-ops-appdata-'))
 process.env.GAME_OPS_APPDATA_OVERRIDE = TEST_APPDATA
 setGodotProcessLister(async () => '')
+
+test('saveBlocker: failed Godot process listing blocks instead of allowing saves', async () => {
+  setGodotProcessLister(async () => { throw new Error('listing failed') })
+  try {
+    const blocker = await saveBlocker(join(tmpdir(), 'some-project'))
+    assert.ok(blocker.length > 0, blocker)
+    assert.match(blocker, /process list unavailable/)
+  } finally {
+    setGodotProcessLister(async () => '')
+  }
+})
+
+test('game.freshRun: failed prepare with safetyId undoes the deletion', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'game-ops-freshrun-'))
+  writeFileSync(join(root, 'project.godot'), '[application]\nconfig/name="Fresh Run Game"\n')
+  writeFileSync(join(root, 'fake-godot.exe'), '')
+  const userDir = join(TEST_APPDATA, 'Godot', 'app_userdata', 'Fresh Run Game')
+  mkdirSync(userDir, { recursive: true })
+  writeFileSync(join(userDir, 'save1.cfg'), 'keep-me')
+  const host = mockHost({ settings: { defaultProjectRoot: root, godotExecutable: join(root, 'fake-godot.exe') } })
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    const result = await worker.request('game.freshRun', { confirmed: true, files: ['save1.cfg', 'missing.cfg'] })
+    assert.equal(result.ok, false)
+    assert.match(result.message, /Skipped 1 file\(s\): missing\.cfg/)
+    assert.match(result.message, /Restored 1 file\(s\)/)
+    assert.equal(readFileSync(join(userDir, 'save1.cfg'), 'utf8'), 'keep-me')
+  } finally {
+    await worker.deactivate()
+    rmSync(root, { recursive: true, force: true })
+    rmSync(userDir, { recursive: true, force: true })
+  }
+})
 
 test('unityPlayWindowSize: portrait orientation is 540x960, anything else 1280x720', () => {
   const root = mkdtempSync(join(tmpdir(), 'unity-play-size-'))
@@ -150,6 +184,13 @@ test('streams command output while retaining its completed result', async () => 
   assert.equal(result.stderr, 'warning\n')
   assert.ok(chunks.some((chunk) => chunk.stream === 'stdout' && chunk.text.includes('export started')))
   assert.ok(chunks.some((chunk) => chunk.stream === 'stderr' && chunk.text.includes('warning')))
+})
+
+test('run keeps a UTF-8 letter split between chunks whole', async () => {
+  const script = 'const b=Buffer.from("café\\n","utf8");process.stdout.write(b.subarray(0,4));setTimeout(()=>process.stdout.write(b.subarray(4)),50)'
+  const result = await run(process.execPath, ['-e', script], undefined, 15000)
+  assert.equal(result.code, 0)
+  assert.equal(result.stdout, 'café\n')
 })
 
 test('terminates timed-out commands and releases their child events', async () => {
@@ -980,4 +1021,31 @@ test('project.saveOverride on one-way mirror stores in orca.storage and survives
       rmSync(root, { recursive: true, force: true })
     }
   }
+})
+
+test('project.saveOverride refuses when sync state is unknown and saves nothing', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'game-ops-override-unknown-'))
+  writeFileSync(join(root, 'project.godot'), 'config_version=5\n')
+  const storage: Record<string, string> = {}
+  const host = mockHost({ storage, settings: { defaultProjectRoot: root } })
+  const worker = await mountWorker(workerModule, { host })
+  workerModule.setOneWayMirrorCheckerForTest(async () => 'unknown')
+  try {
+    const saved = await worker.request('project.saveOverride', { values: { appName: 'Should Not Save' } }) as any
+    assert.equal(saved.ok, false)
+    assert.equal(saved.message, 'Could not read the sync state; nothing was saved. Try again.')
+    assert.equal(existsSync(join(root, '.godot-builder.json')), false)
+    assert.equal(Object.values(storage).some((v) => typeof v === 'string' && v.includes('Should Not Save')), false)
+  } finally {
+    workerModule.setOneWayMirrorCheckerForTest(null)
+    await worker.deactivate()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('Unity analytics and boot noise is hidden, the game\'s own network errors are not', () => {
+  const filter = createOutputFilter()
+  assert.equal(filter('Curl error 6: Could not resolve host: cdp.cloud.unity3d.com'), null)
+  assert.equal(filter('    "memorysetup-temp-allocator-size-gfx=262144"'), null)
+  assert.ok(filter('Curl error 6: Could not resolve host: api.mygame.com'))
 })

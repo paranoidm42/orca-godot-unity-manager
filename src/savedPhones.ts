@@ -147,21 +147,6 @@ export function createSavedPhones(deps: SavedPhonesDeps) {
     if (result.ok && result.serial && classifySerial(result.serial) === 'wifi') await save(result.serial).catch(() => null)
     return result
   }
-  /** A successful pair is saved at the connect port discovered over mDNS for the same host (pairing port != connect port). */
-  async function savePair(address: string, result: WirelessResult): Promise<WirelessResult> {
-    if (!result.ok || !isValidWirelessAddress(address)) return result
-    let target = address
-    let hw: string | null = null
-    try {
-      const text = await adbText(['mdns', 'services'])
-      const port = parseMdnsConnectPort(text, hostOf(address))
-      if (port) target = `${hostOf(address)}:${port}`
-      hw = parseMdnsServices(text).find((s) => s.address === target)?.hardwareId ?? null
-    } catch {}
-    await save(target, undefined, { id: hw }).catch(() => null)
-    return { ...result, serial: target }
-  }
-
   async function list(): Promise<{ phones: SavedPhoneView[] }> {
     const [saved, devicesText, mdnsText] = await Promise.all([
       readAll(),
@@ -388,6 +373,6 @@ export function createSavedPhones(deps: SavedPhonesDeps) {
     return { ok: true, message: `Forgotten ${address}.` }
   }
 
-  return { save, saveOnSuccess, savePair, pairAndConnect, list, connect: connectSaved, connectById, pair: pairById, forget }
+  return { save, saveOnSuccess, pairAndConnect, list, connect: connectSaved, connectById, pair: pairById, forget }
 }
 export type SavedPhonesService = ReturnType<typeof createSavedPhones>

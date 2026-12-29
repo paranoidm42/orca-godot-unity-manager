@@ -674,7 +674,6 @@
     clearSuggestions,
     runGodot,
     restartGodot,
-    restartGles3: restartGodot,
     runTests,
     freshRun,
     createSnapshot,

@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import type { Readable } from 'node:stream'
+import { StringDecoder } from 'node:string_decoder'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
   AndroidBuildJob,
@@ -54,7 +55,8 @@ import { createGitRepo } from './gitRepo.ts'
 import { createServerSsh } from './serverSsh.ts'
 import { activeProject, pickFile, pickFolder, rememberProject, resolvePicked } from './projectPicker'
 import { detectEngines, parseProjectEngines, suggestRoots, PROJECT_ENGINES_KEY } from './engines/engine'
-import { createProjectRegistry } from './projectRegistry'
+import { createProjectRegistry, parsePaths, RECENT_KEY } from './projectRegistry'
+import { createProjectTrust, type ProjectTrust } from './projectTrust'
 import { createProjectTrash } from './projectTrash'
 import { createSaveOps, type SaveOps } from './saveOps'
 import { detectTests, testArgs } from './testRunner'
@@ -72,7 +74,7 @@ import { createUnityPlay, type UnityPlay, type PlayOrientation } from './engines
 import { releasePlayEditors } from './engines/unity/playCopy'
 import { createUnityAutoPrepare, type UnityAutoPrepare } from './engines/unity/autoPrepare'
 import { createGodotRequirements, defaultGodotDataDir, templateGroupPresent } from './engines/godot/requirements'
-import { CANCELLABLE_WORK, CANCELLED_STDERR, cancelWork, currentWorkScope, isWorkCancelled, registerChild, runWithWorkScope } from './workScope'
+import { CANCELLABLE_WORK, CANCELLED_STDERR, cancelWork, currentWorkScope, isWorkCancelled, killAllRegisteredChildren, registerChild, wasForceKilled, runWithWorkScope } from './workScope'
 
 const SELECTED_PROJECT = 'selectedProject'
 const KEEP_AWAKE_KEY = 'keepAwakeOriginal'
@@ -91,16 +93,17 @@ let pendingUnityPlayOrientation: PlayOrientation | null = null
 let releasePlayEditorsImpl: typeof releasePlayEditors = releasePlayEditors
 export function setReleasePlayEditorsForTest(fn: typeof releasePlayEditors | null): void { releasePlayEditorsImpl = fn ?? releasePlayEditors }
 export function setActiveUnityPlayForTest(play: UnityPlay | null): void { activeUnityPlay = play }
-let oneWayMirrorChecker: ((root: string) => Promise<boolean>) | null = null
-const oneWayCache = new Map<string, { at: number; value: Promise<boolean> }>()
-export function setOneWayMirrorCheckerForTest(fn: ((root: string) => Promise<boolean>) | null): void { oneWayMirrorChecker = fn; oneWayCache.clear() }
+let oneWayMirrorChecker: ((root: string) => Promise<boolean | 'unknown'>) | null = null
+const oneWayCache = new Map<string, { at: number; value: Promise<boolean | 'unknown'> }>()
+export function setOneWayMirrorCheckerForTest(fn: ((root: string) => Promise<boolean | 'unknown'>) | null): void { oneWayMirrorChecker = fn; oneWayCache.clear() }
 // Settings are read very often and every check starts a mutagen process, so an answer is kept for 15 s.
-async function isOneWayMirrorRoot(root: string): Promise<boolean> {
+async function isOneWayMirrorRoot(root: string): Promise<boolean | 'unknown'> {
   if (!oneWayMirrorChecker) return false
   const hit = oneWayCache.get(root)
   if (hit && Date.now() - hit.at < 15000) return hit.value
-  const value = oneWayMirrorChecker(root).catch(() => false)
+  const value = oneWayMirrorChecker(root).catch(() => 'unknown' as const)
   oneWayCache.set(root, { at: Date.now(), value })
+  void value.then((v) => { if (v === 'unknown' && oneWayCache.get(root)?.value === value) oneWayCache.delete(root) })
   return value
 }
 const overrideStorage = (orca: OrcaWorkerApi) => ({
@@ -115,6 +118,31 @@ function getImportCache(orca: OrcaWorkerApi): ImportCache {
     get: (key) => orca.storage.get(key),
     set: (key, value) => orca.storage.set(key, value as Parameters<typeof orca.storage.set>[1])
   })
+}
+
+let projectTrust: ProjectTrust | null = null
+function getProjectTrust(orca: OrcaWorkerApi): ProjectTrust {
+  projectTrust ??= createProjectTrust({
+    get: (key) => orca.storage.get(key),
+    set: async (key, value) => { await orca.storage.set(key, value as Parameters<typeof orca.storage.set>[1]) },
+  })
+  return projectTrust
+}
+async function knownRoots(orca: OrcaWorkerApi): Promise<string[]> {
+  const recent = parsePaths(await orca.storage.get(RECENT_KEY).catch(() => null))
+  const selected = await orca.storage.get(SELECTED_PROJECT).catch(() => null)
+  return typeof selected === 'string' && selected ? [selected, ...recent] : recent
+}
+async function trustState(orca: OrcaWorkerApi, trusted?: boolean) {
+  const trust = getProjectTrust(orca)
+  const root = await activeRoot(orca).catch(() => '')
+  const godotRoot = root && existsSync(join(root, 'project.godot')) ? root : ''
+  await trust.seedKnownRoots(await knownRoots(orca))
+  return { state: await trust.resolve(godotRoot || undefined, trusted) }
+}
+/** A user-started run/build explicitly trusts this project folder. */
+async function trustActive(orca: OrcaWorkerApi, root: string): Promise<void> {
+  if (root && existsSync(join(root, 'project.godot'))) await getProjectTrust(orca).set(root, true).catch(() => {})
 }
 
 function getAutoImport(orca: OrcaWorkerApi): AutoImport {
@@ -138,6 +166,7 @@ function getAutoImport(orca: OrcaWorkerApi): AutoImport {
         return true
       }
     },
+    isTrusted: async (root) => { await getProjectTrust(orca).seedKnownRoots(await knownRoots(orca)); return getProjectTrust(orca).isTrusted(root) },
     startImport: (root, exe) => startGodot(orca, 'import', root, exe)
   })
   return autoImport
@@ -239,11 +268,14 @@ const IMPORTANT_RE = /ERROR|WARNING|[Ee]rror:|[Ff]ailed/
 const GODOT_ERROR_RE = /^\s*(?:(?:SCRIPT |USER )?ERROR|[Ee]rror):/
 export function stripAnsi(text: string): string { return text.replace(ANSI_RE, '') }
 export type OutputLine = { text: string; important: boolean }
+// Unity's analytics hosts are often blocked by an ad blocker, and boot settings are printed at every start; neither says anything about the game.
+const UNITY_NOISE_RE = /^Curl error \d+: .*\b(cdp|config\.uca)\.cloud\.unity3d\.com|^\s*"memorysetup-[a-z-]+=\d+"$|^\[UnityMemory\] Configuration Parameters/
+
 export function createOutputFilter(): (line: string) => OutputLine | null {
   const stages = new Map<string, number>()
   return (line: string) => {
     const text = stripAnsi(line).trimEnd()
-    if (!text.trim()) return null
+    if (!text.trim() || UNITY_NOISE_RE.test(text)) return null
     if (IMPORTANT_RE.test(text)) return { text, important: true }
     const progress = /^\s*\[\s*(\d{1,3})%\s*\]\s*(.*)$/.exec(text)
     if (progress) {
@@ -369,23 +401,35 @@ export function run(
       if (settled) return
       settled = true
       cleanup()
-      resolveResult(scope?.cancelled ? { code: -1, stdout: result.stdout, stderr: CANCELLED_STDERR } : result)
+      resolveResult(scope?.cancelled || wasForceKilled(child) ? { code: -1, stdout: result.stdout, stderr: CANCELLED_STDERR } : result)
     }
     registerChild(child)
+    const stdoutDecoder = new StringDecoder('utf8')
+    const stderrDecoder = new StringDecoder('utf8')
+    const flushDecoders = () => {
+      const outTail = stdoutDecoder.end()
+      if (outTail) { stdout = appendBoundedOutput(stdout, outTail); onOutput?.('stdout', outTail) }
+      const errTail = stderrDecoder.end()
+      if (errTail) { stderr = appendBoundedOutput(stderr, errTail); onOutput?.('stderr', errTail) }
+    }
     const onStdout = (data: Buffer) => {
-      const text = data.toString()
+      const text = stdoutDecoder.write(data)
+      if (!text) return
       stdout = appendBoundedOutput(stdout, text)
       onOutput?.('stdout', text)
     }
     const onStderr = (data: Buffer) => {
-      const text = data.toString()
+      const text = stderrDecoder.write(data)
+      if (!text) return
       stderr = appendBoundedOutput(stderr, text)
       onOutput?.('stderr', text)
     }
     const onError = (error: Error) => {
+      flushDecoders()
       finish({ code: -1, stdout, stderr: timedOut ? appendBoundedOutput(stderr, 'Command timed out.') : stderr || error.message })
     }
     const onClose = (code: number | null) => {
+      flushDecoders()
       finish({
         code: timedOut ? -1 : code ?? -1,
         stdout,
@@ -411,7 +455,8 @@ const PS = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
 async function defaultGodotProcessList(): Promise<string> {
   if (process.platform !== 'win32') return ''
   const result = await run(PS, ['-NoProfile', '-NonInteractive', '-Command', "Get-CimInstance Win32_Process -Filter \"Name LIKE 'godot%'\" | ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }"], undefined, 8000)
-  return result.code === 0 ? result.stdout : ''
+  if (result.code !== 0) throw new Error(result.stderr.trim() || `Godot process listing failed (exit ${result.code}).`)
+  return result.stdout
 }
 let godotProcessList: () => Promise<string> = defaultGodotProcessList
 export function setGodotProcessLister(lister: (() => Promise<string>) | null): void { godotProcessList = lister ?? defaultGodotProcessList }
@@ -448,11 +493,11 @@ export function matchExternalGodot(listing: string, root: string): string | null
   return null
 }
 
-async function saveBlocker(root: string): Promise<string> {
+export async function saveBlocker(root: string): Promise<string> {
   const owned = godotBlocker()
   if (owned) return owned
   let listing = ''
-  try { listing = await godotProcessList() } catch {}
+  try { listing = await godotProcessList() } catch { return 'a possible Godot process for this project (process list unavailable)' }
   const pid = matchExternalGodot(listing, root)
   return pid ? `a Godot process for this project (PID ${pid})` : ''
 }
@@ -717,7 +762,7 @@ async function projectConfigInfo(orca: OrcaWorkerApi): Promise<ProjectConfigInfo
     webPreset: stored.webExportPreset
   }
   if (root) {
-    if (await isOneWayMirrorRoot(root)) {
+    if (await isOneWayMirrorRoot(root) === true) {
       const stored = await orca.storage.get(projectOverrideKey(root)).catch(() => null)
       return loadProjectConfig(root, legacy, stored)
     }
@@ -839,8 +884,9 @@ async function startOwned(
     if (slot.emit) output(orca, id, stream, visibleLine)
   }
 
-  const handleChunk = (stream: 'stdout' | 'stderr', data: Buffer) => {
-    const text = data.toString()
+  const decoders: Record<'stdout' | 'stderr', StringDecoder> = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') }
+  const handleText = (stream: 'stdout' | 'stderr', text: string) => {
+    if (!text) return
     if (summaryOnExit) testOutput = (testOutput + text).slice(-MAX_TEST_OUTPUT_CHARS)
     const state = streams[stream]
     const lines = (state.pending + text).split(/\r\n|\n|\r/)
@@ -852,6 +898,7 @@ async function startOwned(
     }
   }
 
+  const handleChunk = (stream: 'stdout' | 'stderr', data: Buffer) => handleText(stream, decoders[stream].write(data))
   child.stdout.on('data', (data: Buffer) => handleChunk('stdout', data))
   child.stderr.on('data', (data: Buffer) => handleChunk('stderr', data))
   child.on('error', (error) => output(orca, id, 'system', error.message))
@@ -860,6 +907,7 @@ async function startOwned(
     if (finished) return
     finished = true
     for (const stream of ['stdout', 'stderr'] as const) {
+      handleText(stream, decoders[stream].end())
       if (streams[stream].pending) handleLine(stream, streams[stream].pending)
       flushSuppressed(stream)
     }
@@ -989,6 +1037,7 @@ async function runGodot(orca: OrcaWorkerApi, mode: 'gles3' | 'vulkan' | 'editor'
   if (!root || !existsSync(join(root, 'project.godot'))) return { ok: false, message: 'Select a project folder containing project.godot.' }
   const executable = resolveGodotExecutable(config.godotExecutable)
   if (!executable) return { ok: false, message: godotLaunchError(config.godotExecutable) }
+  await trustActive(orca, root)
   return startGodot(orca, mode, root, executable)
 }
 
@@ -1020,6 +1069,7 @@ async function runTests(orca: OrcaWorkerApi, suite: string): Promise<OperationRe
   if (!root || !existsSync(join(root, 'project.godot'))) return { ok: false, message: 'Select a project folder containing project.godot.' }
   const executable = resolveGodotExecutable(config.godotExecutable)
   if (!executable) return { ok: false, message: godotLaunchError(config.godotExecutable) }
+  await trustActive(orca, root)
   const found = detectTests({ ...nodeFileReader, ...nodeDirLister }, root)
   if (!found.runner) return { ok: false, message: 'No test runner detected. Install gdUnit4 or GUT in addons/.' }
   if (!found.suites.some((s) => s.id === suite)) return { ok: false, message: 'Unknown test suite.' }
@@ -1044,8 +1094,13 @@ async function freshRun(orca: OrcaWorkerApi, confirmed: boolean, files: string[]
   const config = await settings(orca)
   const executable = resolveGodotExecutable(config.godotExecutable)
   if (!executable) return { ok: false, message: `Fresh Run could not start: ${godotLaunchError(config.godotExecutable)} No files were changed.` }
+  await trustActive(orca, root)
   const prepared = await ops.freshRunPrepare(files, confirmed)
-  if (!prepared.ok) return prepared
+  if (!prepared.ok) {
+    if (!prepared.safetyId) return prepared
+    const undone = await ops.undoFreshRun(prepared.safetyId, root)
+    return { ...prepared, message: `${prepared.message} ${undone.message}`, save: undone.save ?? prepared.save }
+  }
   let undone: SaveResult | null = null
   const started = await startGodot(orca, 'gles3', root, executable, false, async () => {
     if (!prepared.safetyId) return
@@ -1105,7 +1160,9 @@ async function androidState(
   if (dh.restorePending()) await Promise.race([dh.restore().catch(() => false), new Promise((done) => setTimeout(done, 1500))])
   const listing = await adb.listDevices()
   // A paired phone can appear twice (adb's own adb-<id>-… and our IP:port connection); show it once.
-  const mdnsText = await run(config.adbPath, ['mdns', 'services'], undefined, 8000).then((r) => `${r.stdout}\n${r.stderr}`).catch(() => '')
+  const mdnsText = listing.devices.some((d) => d.serial.startsWith('adb-'))
+    ? await run(config.adbPath, ['mdns', 'services'], undefined, 8000).then((r) => `${r.stdout}\n${r.stderr}`).catch(() => '')
+    : ''
   const devices = dropDuplicateDevices(listing.devices, mdnsText, serial)
   const activeDevice = resolveAndroidDevice(devices, serial) ?? resolveAndroidDevice(devices)
   const awakeValue = activeDevice ? await orca.storage.get(`${KEEP_AWAKE_KEY}:${activeDevice.serial}`) : null
@@ -1164,6 +1221,7 @@ async function buildAndroidArtifact(
   if (!root || !existsSync(join(root, 'project.godot'))) return { ok: false, message: 'Select a Godot project before building.', state: await androidState(orca) }
   const executable = resolveGodotExecutable(config.godotExecutable)
   if (!executable) return { ok: false, message: godotLaunchError(config.godotExecutable), state: await androidState(orca) }
+  await trustActive(orca, root)
   const values = await projectValues(orca)
   if (!values.androidPreset) return { ok: false, message: 'No Android export preset found. Create one in Godot (Project > Export) or set it in the Project tab.', state: await androidState(orca) }
   let cfg = (() => { try { return readFileSync(join(root, 'export_presets.cfg'), 'utf8') } catch { return '' } })()
@@ -1338,6 +1396,7 @@ async function buildWeb(orca: OrcaWorkerApi): Promise<WebResult> {
   if (!executable) {
     return { ok: false, message: godotLaunchError(config.godotExecutable), state: await webState(orca) }
   }
+  await trustActive(orca, root)
   const preset = values.webPreset
   if (values.customWebBuildCmd.trim() === '') {
     if (!preset) {
@@ -1646,9 +1705,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   handle('game.inspect', async () => inspect(orca))
   handle('game.run', async ({ mode }) => runGodot(orca, mode))
   handle('godot.autoImport', async (input?: { enabled?: boolean }) => ({ enabled: await getAutoImport(orca).setEnabled(input?.enabled) }))
+  handle('project.trust', async (input?: { trusted?: boolean }) => trustState(orca, input?.trusted))
+  await getProjectTrust(orca).seedKnownRoots(await knownRoots(orca)).catch(() => {})
   getAutoImport(orca).start()
   handle('game.restartGodot', async () => restartGodot(orca))
-  handle('game.restartGles3', async () => restartGodot(orca))
   handle('game.freshRun', async ({ confirmed, files }) => freshRun(orca, confirmed, files))
   handle('game.test', async ({ suite }) => runTests(orca, suite))
   handle('save.inspect', async () => getSaveOps(orca).inspect())
@@ -1766,7 +1826,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   handle('project.saveOverride', async ({ values }) => {
     const root = await activeRoot(orca)
     if (!root) return { ok: false, message: 'Select a project folder first.' }
-    const saved = (await isOneWayMirrorRoot(root))
+    const oneWay = await isOneWayMirrorRoot(root)
+    if (oneWay === 'unknown') return { ok: false, message: 'Could not read the sync state; nothing was saved. Try again.', config: await projectConfigInfo(orca) }
+    const saved = oneWay
       ? await saveProjectOverrideToStorage(root, values, overrideStorage(orca))
       : saveProjectOverride(root, values)
     return { ...saved, config: await projectConfigInfo(orca) }
@@ -1883,10 +1945,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   handle('web.serve', async ({ action }) => serveWebBuild(orca, action === 'stop' ? 'stop' : 'start'))
   const unityCli = createUnityCli({ run: nodeUnityCliRun, env: nodePathEnv(), exists: existsSync })
   const unityProjects = createUnityProjects(unityCli, { lockHeld: nodeUnityLockHeld, readText: (p) => { try { return readFileSync(p, 'utf8') } catch { return null } } })
-  const isOneWayMirror = async (root: string) => {
-    try { const { mirrors: list } = await mirrors.list(); return list.some((m) => { const r = relative(m.localPath, root); return !r.startsWith('..') && !isAbsolute(r) && m.oneWay }) } catch { return false }
+  const oneWayMirrorState = async (root: string): Promise<boolean | 'unknown'> => {
+    try {
+      const listed = await mirrors.list()
+      // Installed but with a message: the session list could not be read reliably.
+      if (listed.installed && listed.message?.trim()) return 'unknown'
+      return listed.mirrors.some((m) => { const r = relative(m.localPath, root); return !r.startsWith('..') && !isAbsolute(r) && m.oneWay })
+    } catch { return 'unknown' }
   }
-  oneWayMirrorChecker = isOneWayMirror
+  const isOneWayMirror = async (root: string) => (await oneWayMirrorState(root)) === true
+  oneWayMirrorChecker = oneWayMirrorState
   const unityEditor = createUnityEditor(unityCli, {
     lockHeld: nodeUnityLockHeld,
     isOneWayMirror,
@@ -1939,7 +2007,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     prepare: async (root) => { pendingUnityPlayRoot = root; await unityPlay.prepare(root) },
     isBusy: () => {
       const j = unityPlay.job()
-      if (j?.running) return true // a closed game keeps phase 'run'
+      // Phase 'run' is ignored: a running game must not block background build-next prepares.
+      if (j?.running && j.phase !== 'run') return true
       return owned.has('godot-gles3') || owned.has('godot-vulkan') || owned.has('godot-editor')
     }
   })
@@ -2021,8 +2090,10 @@ export async function deactivate(): Promise<void> {
   activeUnityAutoPrepare = null
   activeUnityPlay = null
   try { await activeUnityBuild?.cancel() } catch {}
+  const ownedChildren = new Set([...owned.values()].map(({ child }) => child))
   for (const { child } of owned.values()) killWithFallback(child)
   owned.clear()
+  killAllRegisteredChildren(ownedChildren)
   await stopWeb()
 }
 

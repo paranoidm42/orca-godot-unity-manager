@@ -610,7 +610,6 @@ test('godot Play view: run card segments pick Play mode, Restart/Stop act on run
     'game.run': async (i: any) => { runModes.push(i.mode); return { ok: true, message: 'running', process: { id: i.mode === 'vulkan' ? 'godot-vulkan' : 'godot-gles3', status: 'running', label: 'Game' } } },
     'game.stop': async (i: any) => { stoppedId = i.id; return { ok: true, message: 'stopped' } },
     'game.restartGodot': async () => { restarted++; return { ok: true, message: 'restarted', process: { id: 'godot-vulkan', status: 'running', label: 'Game' } } },
-    'game.restartGles3': async () => { restarted++; return { ok: true, message: 'restarted', process: { id: 'godot-gles3', status: 'running', label: 'Game' } } },
   })
   try {
     await flush(); const GB = sandbox.GB; GB.views.godot.update(GB.state); await flush()

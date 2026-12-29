@@ -1,8 +1,9 @@
 import type { Exec } from './mirror.ts';
 import { defaultExec } from './mirror.ts';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { SSH_TARGET_RE } from './validate.ts';
 import type { EngineId } from './engines/engine';
 
@@ -71,23 +72,10 @@ export function createServerSsh(deps: { env: NodeJS.ProcessEnv; home?: string; e
     return hint ? `${line || 'SSH failed'} ${hint}` : line || 'SSH failed';
   };
 
-  const writeAlias = (alias: string, host: string, port?: string, key?: string, jump?: string): { ok: true } | { ok: false; message: string } => {
+  const writeAlias = (alias: string, host: string, port?: string, key?: string, jump?: string): { ok: true; alias: string } | { ok: false; message: string } => {
     const at = host.indexOf('@');
     const user = at >= 0 ? host.slice(0, at) : '';
     const hostName = at >= 0 ? host.slice(at + 1) : host;
-    const lines: string[] = [];
-    lines.push(`# >>> godot-builder alias ${alias}`);
-    lines.push(`Host ${alias}`);
-    lines.push(`  HostName ${hostName}`);
-    if (user) lines.push(`  User ${user}`);
-    if (port) lines.push(`  Port ${port}`);
-    if (jump) lines.push(`  ProxyJump ${jump}`);
-    if (key) {
-      lines.push(`  IdentityFile "${key.replace(/\\/g, '/')}"`);
-      lines.push('  IdentitiesOnly yes');
-    }
-    lines.push(`# <<< godot-builder alias ${alias}`);
-    const block = lines.join('\n');
     const sshDir = path.join(home, '.ssh');
     const cfg = path.join(sshDir, 'config');
     try {
@@ -101,25 +89,74 @@ export function createServerSsh(deps: { env: NodeJS.ProcessEnv; home?: string; e
     } catch (err) {
       return { ok: false, message: err instanceof Error ? err.message : String(err) };
     }
-    const startMark = `# >>> godot-builder alias ${alias}`;
-    const endMark = `# <<< godot-builder alias ${alias}`;
+    const blockValues = (block: string): { hostName: string; user: string; port: string } => {
+      const get = (k: string) => {
+        const m = block.match(new RegExp(`^\\s*${k}\\s+(\\S+)`, 'im'));
+        return m ? m[1] : '';
+      };
+      return { hostName: get('HostName'), user: get('User'), port: get('Port') };
+    };
+    // Whole-line marker match: alias gb-x must not match the block of gb-x-2222.
+    const findBlock = (text: string, name: string): { start: number; end: number; endMarkLen: number } | null => {
+      const startMark = `# >>> godot-builder alias ${name}`;
+      const endMark = `# <<< godot-builder alias ${name}`;
+      let start = -1;
+      let offset = 0;
+      for (const line of text.split(String.fromCharCode(10))) {
+        const trimmed = line.endsWith(String.fromCharCode(13)) ? line.slice(0, -1) : line;
+        if (start < 0 && trimmed === startMark) start = offset;
+        else if (start >= 0 && trimmed === endMark) return { start, end: offset, endMarkLen: endMark.length };
+        offset += line.length + 1;
+      }
+      return null;
+    };
+    let effective = alias;
+    for (;;) {
+      const found = findBlock(existing, effective);
+      const si = found ? found.start : -1;
+      const ei = found ? found.end : -1;
+      if (si < 0 || ei < 0) break;
+      const cur = blockValues(existing.slice(si, ei));
+      if (cur.hostName === hostName && cur.user === user && cur.port === (port ?? '')) break;
+      const hash = createHash('sha256').update(`${user}@${hostName}:${port ?? ''}`).digest('hex').slice(0, 6);
+      const hashed = `${alias}-${hash}`;
+      if (hashed === effective) {
+        // Same hash but different values: extend deterministically.
+        effective = `${hashed}-${cur.hostName.length}-${user.length}`;
+        break;
+      }
+      effective = hashed;
+    }
+    const lines: string[] = [];
+    lines.push(`# >>> godot-builder alias ${effective}`);
+    lines.push(`Host ${effective}`);
+    lines.push(`  HostName ${hostName}`);
+    if (user) lines.push(`  User ${user}`);
+    if (port) lines.push(`  Port ${port}`);
+    if (jump) lines.push(`  ProxyJump ${jump}`);
+    if (key) {
+      lines.push(`  IdentityFile "${key.replace(/\\/g, '/')}"`);
+      lines.push('  IdentitiesOnly yes');
+    }
+    lines.push(`# <<< godot-builder alias ${effective}`);
+    const block = lines.join('\n');
     let updated: string;
-    const startIdx = existing.indexOf(startMark);
-    const endIdx = startIdx >= 0 ? existing.indexOf(endMark, startIdx) : -1;
-    if (startIdx >= 0 && endIdx >= 0) {
-      const before = existing.slice(0, startIdx);
-      const after = existing.slice(endIdx + endMark.length);
-      updated = before + block + after;
+    const foundBlock = findBlock(existing, effective);
+    if (foundBlock) {
+      updated = existing.slice(0, foundBlock.start) + block + existing.slice(foundBlock.end + foundBlock.endMarkLen);
     } else {
       const sep = existing.length === 0 ? '' : existing.endsWith('\n') ? '\n' : '\n\n';
       updated = existing + sep + block + '\n';
     }
+    if (updated === existing) return { ok: true, alias: effective };
     try {
+      // Written in place: a replaced file would lose its permissions, and ssh refuses a config with wrong ones. A crash mid-write is covered by the copy.
+      if (existing) copyFileSync(cfg, `${cfg}.godot-builder-backup`);
       writeFileSync(cfg, updated);
     } catch (err) {
       return { ok: false, message: err instanceof Error ? err.message : String(err) };
     }
-    return { ok: true };
+    return { ok: true, alias: effective };
   };
 
   const connect = async (input: { host: string; port?: string; key?: string; jump?: string }): Promise<ConnectResult> => {
@@ -155,6 +192,7 @@ export function createServerSsh(deps: { env: NodeJS.ProcessEnv; home?: string; e
       alias = 'gb-' + (slugify(slugSource) || 'server');
       const written = writeAlias(alias, hostRaw, port, key, jump);
       if (!written.ok) return fail(written.message);
+      alias = written.alias;
       target = alias;
     }
     const res = await exec(sshExe, ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', target, 'uname -s'], env, 30000);

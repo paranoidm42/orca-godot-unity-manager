@@ -13,9 +13,9 @@ const fail = (message: string): UnityResult => ({ ok: false, data: null, code: '
 const flush = () => new Promise<void>((r) => setImmediate(r))
 
 type StatusStep = UnityResult | 'never'
-function setup(opts: { changed?: number; first?: boolean; statuses?: StatusStep[]; exe?: boolean; state?: UnityPlayState | null; delay?: () => Promise<void> } = {}) {
+function setup(opts: { changed?: number; changedFn?: () => number; first?: boolean; statuses?: StatusStep[]; exe?: boolean; state?: UnityPlayState | null; delay?: () => Promise<void>; swapBuild?: () => void } = {}) {
   const calls: string[][] = []
-  const launched: Array<{ exe: string; args: string[]; killed: boolean }> = []
+  const launched: Array<{ exe: string; args: string[]; killed: boolean; exit: () => void }> = []
   const editorStops: string[] = []
   const keepaliveTouches: string[] = []
   const stateBox: { current: UnityPlayState | null; writes: UnityPlayState[] } = { current: opts.state ?? null, writes: [] }
@@ -34,7 +34,8 @@ function setup(opts: { changed?: number; first?: boolean; statuses?: StatusStep[
   }
   const play = createUnityPlay({
     playCopyDir: () => COPY,
-    syncPlayCopy: async () => ({ changed: opts.changed ?? 3, removed: 0, first: opts.first ?? true }),
+    syncPlayCopy: async () => ({ changed: opts.changedFn?.() ?? opts.changed ?? 3, removed: 0, first: opts.first ?? true }),
+    swapBuild: opts.swapBuild ? () => opts.swapBuild?.() : undefined,
     readState: () => stateBox.current,
     writeState: (_dir, s) => { stateBox.current = s; stateBox.writes.push({ ...s }) },
     exeExists: () => opts.exe ?? true,
@@ -45,9 +46,10 @@ function setup(opts: { changed?: number; first?: boolean; statuses?: StatusStep[
       stop: async (p: string) => { editorStops.push(p); return { ok: true, message: 'closed' } },
     },
     launch: (exe, args) => {
-      const rec = { exe, args, killed: false }
+      let resolveExit: (v: unknown) => void = () => {}
+      const rec = { exe, args, killed: false, exit: () => resolveExit(undefined) }
       launched.push(rec)
-      return { pid: 42, kill: () => { rec.killed = true }, exited: new Promise(() => {}) }
+      return { pid: 42, kill: () => { rec.killed = true }, exited: new Promise((r) => { resolveExit = r }) }
     },
     touchKeepalive: (d) => { keepaliveTouches.push(d) },
     delay: opts.delay ?? (async () => {}),
@@ -219,4 +221,50 @@ test('play and prepare touch the copy keepalive', async () => {
   const skipped = setup({ changed: 0, first: false, exe: true, state: { builtOk: true, buildTimeMs: 17000 } })
   await skipped.play.play(ROOT)
   deepEqual(skipped.keepaliveTouches, [COPY])
+})
+
+test('bg(1) failed background build writes builtOk=false, so the old game cannot launch next', async () => {
+  const { play, launched, stateBox } = setup({ statuses: [
+    ok({ status: 'running', buildId: 'b1' }),
+    ok({ status: 'completed', buildId: 'b1', result: 'Succeeded', failed: false, buildTimeMs: 17000 }),
+    ok({ status: 'completed', buildId: 'b1', result: 'Failed', failed: true, errors: [{ message: 'CS1002' }] }),
+  ] })
+  await play.play(ROOT)
+  equal(stateBox.current?.builtOk, true)
+  const j = await play.prepare(ROOT)
+  equal(j.phase, 'run')
+  equal(stateBox.current?.builtOk, false, 'background build persisted builtOk=false before building')
+  equal(launched.length, 1)
+})
+
+test('bg(2) play syncs first: edits after background build discard build-next and rebuild', async () => {
+  let changed = 3
+  let swaps = 0
+  const { play, calls, launched } = setup({ changedFn: () => changed, swapBuild: () => { swaps++ } })
+  await play.play(ROOT)
+  await play.prepare(ROOT) // background build-next ready
+  changed = 2 // edits land after the background sync
+  const j = await play.play(ROOT)
+  equal(j.phase, 'run'); equal(swaps, 0, 'outdated build-next was not swapped in')
+  equal(calls.filter((c) => c[2] === 'run').length, 3, 'play rebuilt instead of launching build-next')
+  equal(launched.length, 2)
+})
+
+test('bg(3) game exit still updates the job after a background prepare bumped generation', async () => {
+  const { play, launched } = setup({ swapBuild: () => {} })
+  await play.play(ROOT)
+  await play.prepare(ROOT) // background: ++generation
+  launched[0].exit()
+  await flush(); await flush()
+  equal(play.job()?.phase, 'run'); equal(play.job()?.running, false, 'exit handler ran and background did not resurrect running:true')
+})
+
+test('bg(4) missing build-next on disk is a failure, never a launch', async () => {
+  let changed = 3
+  const { play, launched } = setup({ changedFn: () => changed, exe: false })
+  await play.play(ROOT)
+  await play.prepare(ROOT) // background build-next "succeeds" in the mock CLI
+  changed = 0
+  const j = await play.play(ROOT)
+  equal(j.phase, 'failed'); equal(launched.length, 1, 'no launch when build-next/game.exe is missing and no swapBuild is given')
 })

@@ -1,6 +1,15 @@
 (function () {
   'use strict';
 
+  let trustKey = '';
+  async function refreshTrust(rootEl) {
+    try {
+      const result = await GB.rpc('project.trust', {});
+      const banner = rootEl.querySelector('[data-role="trust-banner"]');
+      if (banner) banner.hidden = !result || result.state !== 'ask';
+    } catch (error) { /* banner stays hidden */ }
+  }
+
   // The switch always shows what the worker stored, also after a failed change.
   async function autoScan(input) {
     const box = document.querySelector('[data-role="auto-scan"]');
@@ -63,6 +72,13 @@
 
     root.innerHTML = `
       <div class="gb-stack gb-gap-sm">
+        <div class="gb-card" data-role="trust-banner" hidden>
+          <div class="gb-card-sub">Do you trust this project? Auto scan opens it with Godot in the background, and that runs the editor plugins inside it. Pressing Play, a test or a build also counts as trust.</div>
+          <div class="gb-row gb-gap-sm">
+            <button type="button" class="gb-btn gb-btn-primary gb-btn-sm" data-action="trust-yes"><span>Trust</span></button>
+            <button type="button" class="gb-btn gb-btn-ghost gb-btn-sm" data-action="trust-no"><span>Not now</span></button>
+          </div>
+        </div>
         ${GB.playKit.runCard({
           playAction: 'run-gles3',
           restartAction: 'restart',
@@ -98,7 +114,9 @@
       const button = target ? target.closest('[data-action]') : null;
       if (!button || !root.contains(button)) return;
       const action = button.dataset.action;
-      if (action === 'run-gles3') {
+      if (action === 'trust-yes' || action === 'trust-no') {
+        void GB.rpc('project.trust', { trusted: action === 'trust-yes' }).then(() => refreshTrust(root)).catch((e) => GB.notice(GB.errorText(e), false));
+      } else if (action === 'run-gles3') {
         GB.set({ godotMode: 'gles3' });
         void GB.actions.runGodot('gles3');
       } else if (action === 'run-vulkan') {
@@ -189,6 +207,10 @@
     const fpsProcess = processes.find((process) => process.status === 'running' && process.fpsSamples.length > 0)
       ?? [...processes].reverse().find((process) => process.fpsSamples.length > 0)
       ?? processes.find((process) => process.status === 'running');
+
+    // Asked again when the project changes, and after a Play, test or build (they trust the project).
+    const nextTrustKey = [project && project.projectRoot, busy, processes.filter((process) => process.status === 'running').length].join('|');
+    if (nextTrustKey !== trustKey) { trustKey = nextTrustKey; void refreshTrust(root); }
 
     // Play runs the selected segment; the action name follows it (run-gles3 / run-vulkan).
     const playBtn = GB.q(root, '[data-action="run-gles3"]') || GB.q(root, '[data-action="run-vulkan"]');
