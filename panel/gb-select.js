@@ -64,6 +64,7 @@
       return {
         value: value,
         label: String(o.textContent || '').trim() || value,
+        title: (o.title ? String(o.title) : '') || (typeof o.getAttribute === 'function' ? (o.getAttribute('title') || '') : ''),
         disabled: !!(o.disabled || (typeof o.hasAttribute === 'function' && o.hasAttribute('disabled'))),
         noI18n: typeof o.hasAttribute === 'function' && o.hasAttribute('data-no-i18n'),
         selected: !!o.selected || (typeof o.hasAttribute === 'function' && o.hasAttribute('selected'))
@@ -91,7 +92,7 @@
   }
 
   function sigOf(opts) {
-    return opts.map(function (o) { return o.value + '\u0001' + o.label + '\u0001' + (o.disabled ? 1 : 0) + '\u0001' + (o.selected ? 1 : 0) + '\u0001' + (o.noI18n ? 1 : 0); }).join('\u0002');
+    return opts.map(function (o) { return o.value + '\u0001' + o.label + '\u0001' + (o.title || '') + '\u0001' + (o.disabled ? 1 : 0) + '\u0001' + (o.selected ? 1 : 0) + '\u0001' + (o.noI18n ? 1 : 0); }).join('\u0002');
   }
 
   // Wrap the value setter so plain `select.value = x` (from redraw code that
@@ -132,7 +133,7 @@
     const shown = native.tagName === 'SELECT' ? label : (sel && sel.value === String(native.value || '') ? sel.label : label);
     if (entry.labelEl) entry.labelEl.textContent = shown;
     // Long names ellipsize in CSS; the full text stays available as tooltip.
-    const tip = shown || (native.getAttribute && native.getAttribute('title')) || '';
+    const tip = (sel && sel.title) || shown || (native.getAttribute && native.getAttribute('title')) || '';
     if (entry.button) {
       if (tip) entry.button.title = tip; else if (typeof entry.button.removeAttribute === 'function') entry.button.removeAttribute('title');
       entry.button.disabled = !!native.disabled;
@@ -172,6 +173,24 @@
     list.textContent = '';
     if (list.replaceChildren) list.replaceChildren();
     entry.rows = [];
+    entry.query = '';
+    if (entry.options.length > 12) {
+      const d0 = doc();
+      const search = d0.createElement('div');
+      search.className = 'gb-selsearch';
+      const box = d0.createElement('input');
+      box.type = 'search';
+      box.className = 'gb-selsearch-input gb-input';
+      box.setAttribute('data-role', 'sel-search');
+      box.setAttribute('aria-label', 'Search');
+      box.placeholder = 'Search';
+      box.addEventListener('input', function () { entry.query = String(box.value || '').toLowerCase(); applyFilter(entry); });
+      box.addEventListener('mousedown', function (ev) { if (ev && ev.stopPropagation) ev.stopPropagation(); });
+      box.addEventListener('click', function (ev) { if (ev && ev.stopPropagation) ev.stopPropagation(); });
+      search.appendChild(box);
+      list.appendChild(search);
+      entry.searchBox = box;
+    } else entry.searchBox = null;
     entry.options.forEach(function (opt, i) {
       if (opt.disabled) return;
       const d = doc();
@@ -180,7 +199,7 @@
       li.setAttribute('role', 'option');
       li.setAttribute('aria-selected', sel && opt.value === sel.value ? 'true' : 'false');
       if (opt.noI18n) li.setAttribute('data-no-i18n', '');
-      li.title = opt.label;
+      li.title = opt.title || opt.label;
       li.dataset.value = opt.value;
       li.dataset.index = String(i);
       const tick = d.createElement('span');
@@ -193,14 +212,35 @@
       li.addEventListener('click', function (ev) { choose(entry, opt.value, true); });
       li.addEventListener('mousedown', function (ev) { if (ev && ev.preventDefault) ev.preventDefault(); });
       list.appendChild(li);
-      entry.rows.push({ value: opt.value, el: li });
+      entry.rows.push({ value: opt.value, el: li, label: opt.label, title: opt.title || '' });
     });
     markActive(entry, activeIndex >= 0 ? activeIndex : entry.rows.findIndex(function (r) { return sel && r.value === sel.value; }));
   }
 
+  function visibleRows(entry) {
+    return (entry.rows || []).filter(function (r) { return !r.filtered; });
+  }
+
+  function applyFilter(entry) {
+    const q = entry.query || '';
+    (entry.rows || []).forEach(function (r) {
+      r.filtered = !!(q && (r.label + ' ' + r.value + ' ' + (r.title || '')).toLowerCase().indexOf(q) < 0);
+      r.el.hidden = r.filtered;
+      if (r.el.style) r.el.style.display = r.filtered ? 'none' : '';
+      if (!r.filtered && typeof r.el.removeAttribute === 'function') r.el.removeAttribute('hidden');
+    });
+    const vis = visibleRows(entry);
+    markActive(entry, vis.length ? 0 : -1);
+  }
+
   function markActive(entry, idx) {
     if (!entry.rows || !entry.rows.length) { activeIndex = -1; return; }
-    activeIndex = Math.max(0, Math.min(idx < 0 ? 0 : idx, entry.rows.length - 1));
+    const vis = visibleRows(entry);
+    if (!vis.length) { activeIndex = -1; entry.rows.forEach(function (r) { if (r.el.classList && r.el.classList.toggle) r.el.classList.toggle('is-active', false); }); return; }
+    // idx is a visible-row index when a filter is on, else the row index callers pass.
+    let target = vis[Math.max(0, Math.min(idx < 0 ? 0 : idx, vis.length - 1))];
+    if (!entry.query && idx >= 0 && entry.rows[idx] && !entry.rows[idx].filtered) target = entry.rows[idx];
+    activeIndex = entry.rows.indexOf(target);
     entry.rows.forEach(function (r, i) {
       if (r.el.classList && r.el.classList.toggle) r.el.classList.toggle('is-active', i === activeIndex);
       if (r.el.setAttribute) r.el.setAttribute('aria-activedescendant', i === activeIndex ? 'true' : 'false');

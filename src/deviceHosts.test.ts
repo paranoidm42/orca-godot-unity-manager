@@ -677,6 +677,63 @@ test('scan allows project servers and reports localState from local adb', async 
   assert.equal(res.devices[1].localState, null);
 });
 
+test('dropDead needs no adb without links and drops a link dead in two consecutive calls', async () => {
+  const empty = makeDeps({ saved: { hosts: ['host'], links: [] } });
+  assert.equal(await createDeviceHosts(empty.deps).dropDead(), 0);
+  assert.equal(empty.adbCalls.length, 0);
+
+  const fake = makeDeps({
+    saved: { hosts: ['host'], links: [makeLink({ localPort: 16005 })] },
+    adbDevices: 'List of devices attached\n127.0.0.1:16005\toffline\n',
+  });
+  const hosts = createDeviceHosts(fake.deps);
+  assert.equal(await hosts.dropDead(), 0);
+  assert.equal(fake.adbCalls.some((a) => a[0] === 'disconnect'), false);
+  assert.equal(await hosts.dropDead(), 1);
+  assert.ok(fake.adbCalls.some((a) => a[0] === 'disconnect' && a[1] === '127.0.0.1:16005'));
+  assert.equal(hosts.restorePending(), false);
+});
+
+test('dropDead ignores a link that is healthy again on the second call', async () => {
+  let good = false;
+  const fake = makeDeps({
+    saved: { hosts: ['host'], links: [makeLink({ localPort: 16006 })] },
+    adbDevices: () => `List of devices attached\n127.0.0.1:16006\t${good ? 'device' : 'offline'}\n`,
+  });
+  const hosts = createDeviceHosts(fake.deps);
+  assert.equal(await hosts.dropDead(), 0);
+  good = true;
+  assert.equal(await hosts.dropDead(), 0);
+  assert.equal(fake.adbCalls.some((a) => a[0] === 'disconnect'), false);
+});
+
+test('restore disconnects a backed-off link that is still listed offline', async () => {
+  const link = makeLink({ localPort: 16007 });
+  const fake = makeDeps({
+    saved: { hosts: ['host'], links: [link] },
+    adbDevices: 'List of devices attached\n127.0.0.1:16007\toffline\n',
+    portOpen: async () => false,
+  });
+  const hosts = createDeviceHosts(fake.deps);
+  await hosts.restore(); // fails, backs off
+  const disconnects = fake.adbCalls.filter((a) => a[0] === 'disconnect').length;
+  await hosts.restore(); // backed off but still listed: must disconnect again
+  assert.ok(fake.adbCalls.filter((a) => a[0] === 'disconnect').length > disconnects);
+});
+
+test('connect disconnects the local serial when it stays offline', async () => {
+  const fake = makeDeps({
+    saved: { hosts: ['host'], links: [] },
+    scanOutput: 'List of devices attached\nABC123\tdevice model:Pixel_5\n',
+    getprop: '5555',
+    forwardPort: '44400',
+    adbDevices: 'List of devices attached\n127.0.0.1:16000\toffline\n',
+  });
+  const result = await createDeviceHosts(fake.deps).connect('host', 'ABC123');
+  assert.equal(result.ok, false);
+  assert.ok(fake.adbCalls.some((a) => a[0] === 'disconnect' && a[1] === '127.0.0.1:16000'));
+});
+
 test('connect on a project server saves it first', async () => {
   const fake = makeDeps({
     saved: { hosts: [], links: [] },

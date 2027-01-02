@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { createPrereqs } from './prereqs.ts';
+import type { Exec } from './mirror.ts';
 
 interface ExecResult {
   code: number;
@@ -333,6 +334,7 @@ test('install mutagen on win32 downloads and extracts into temp home', async () 
   const home = mkdtempSync(join(tmpdir(), 'prereqs-test-'));
   try {
     const exec = makeExec((file, args) => {
+      if (file === 'powershell.exe') return { code: 0, stdout: '', stderr: '' };
       if (file === 'curl.exe') {
         const outIndex = args.indexOf('-o');
         const zipPath = outIndex >= 0 ? args[outIndex + 1] : '';
@@ -372,6 +374,41 @@ test('install mutagen on win32 downloads and extracts into temp home', async () 
     assert.ok(joined.includes('v0.18.1'));
     assert.ok(joined.includes('mutagen_windows_amd64_v0.18.1.zip'));
     assert.ok(joined.includes('https://github.com/mutagen-io/mutagen/releases/download/'));
+
+    const expectedDir = join(home, 'AppData', 'Local', 'Programs', 'mutagen');
+    assert.ok(existsSync(join(expectedDir, 'mutagen.exe')));
+    const pathIdx = exec.calls.findIndex((c) => c.file === 'powershell.exe');
+    const curlIdx = exec.calls.findIndex((c) => c.file === 'curl.exe');
+    assert.ok(pathIdx >= 0 && pathIdx < curlIdx);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('install mutagen aborts before download when user PATH fails', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'prereqs-test-'));
+  try {
+    const seen: { file: string; args: string[]; env: NodeJS.ProcessEnv }[] = [];
+    const exec = ((file: string, args: string[], env: NodeJS.ProcessEnv) => {
+      seen.push({ file, args, env });
+      return Promise.resolve(file === 'powershell.exe'
+        ? { code: 1, stdout: '', stderr: 'registry denied' }
+        : { code: -1, stdout: '', stderr: '' });
+    }) as unknown as Exec;
+    const prereqs = createPrereqs({
+      env: { LOCALAPPDATA: 'D:\\Local' }, home, platform: 'win32', exec,
+      detect: async () => ({}), exists: existsSync,
+    });
+    const res = await prereqs.install('mutagen');
+    assert.equal(res.ok, false);
+    assert.ok(res.message.includes('registry denied'));
+    assert.equal(seen.some((c) => c.file === 'curl.exe' || c.file === 'tar'), false);
+    const ps = seen.find((c) => c.file === 'powershell.exe');
+    assert.ok(ps && ps.env.GB_PATH_DIR === 'D:\\Local\\Programs\\mutagen');
+    const encIdx = ps.args.indexOf('-EncodedCommand');
+    assert.ok(encIdx >= 0);
+    const script = Buffer.from(ps.args[encIdx + 1], 'base64').toString('utf16le');
+    assert.ok(script.includes('GB_PATH_DIR'));
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
@@ -381,6 +418,7 @@ test('install mutagen deletes zip and fails when SHA-256 does not match', async 
   const home = mkdtempSync(join(tmpdir(), 'prereqs-test-'));
   try {
     const exec = makeExec((file, args) => {
+      if (file === 'powershell.exe') return { code: 0, stdout: '', stderr: '' };
       if (file === 'curl.exe') {
         const outIndex = args.indexOf('-o');
         const zipPath = outIndex >= 0 ? args[outIndex + 1] : '';

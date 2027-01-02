@@ -25,17 +25,26 @@
       return errs.map(function (e) { return '<p class="gb-small gb-mono">' + GB.esc(fmtErr(e)) + '</p>'; }).join('');
     }
     function playErrorsHtml() {
-      var errs = (S.playJob && S.playJob.errors) || [];
+      var j = S.playJob || {};
+      var errs = j.errors || [];
+      // Only unfinished code is expected while someone is typing; a missing Unity or licence still shows as an error.
+      if (j.auto && errs.some(function (e) { return /error CS\d+|\bCS\d{4}\b|compile error/i.test(fmtErr(e)); })) return '<div data-role="play-errors"><p class="gb-small gb-muted">Code is not ready yet. It is tried again after the next change.</p><p class="gb-small gb-mono gb-muted">' + GB.esc(fmtErr(errs[0])) + '</p></div>';
       if (!errs.length) return '';
-      return '<div data-role="play-errors">' + errs.map(function (e) { return '<p class="gb-small gb-mono gb-play-error">' + GB.esc(fmtErr(e)) + '</p>'; }).join('') + '</div>';
+      var seen = {}, distinct = [];
+      errs.forEach(function (e) { var t = fmtErr(e); if (t && !seen[t]) { seen[t] = 1; distinct.push(t); } });
+      var h = distinct.slice(0, 3).map(function (e) { return '<p class="gb-small gb-mono gb-play-error">' + GB.esc(e) + '</p>'; }).join('');
+      if (distinct.length > 3) h += '<p class="gb-small gb-muted">+' + (distinct.length - 3) + ' more</p>';
+      return '<div data-role="play-errors">' + h + '</div>';
     }
     function playStatusLine() {
       var j = S.playJob;
       if (!j || !j.phase || j.phase === 'idle') return 'Runs the game in its own window. Unity stays out of sight.';
-      var label = PHASE[j.phase] || j.phase;
+      if (j.phase === 'run' && !j.running && !j.waiting) return 'Game closed';
+      var label = j.waiting ? 'Opens when ready' : j.auto && j.running && j.phase !== 'run' ? 'Preparing in the background' : PHASE[j.phase] || j.phase;
       if (!j.running || j.phase === 'run') return label;
       var secs = Math.max(0, Math.floor((Date.now() - j.startedAt) / 1000));
-      return label + ' \u00b7 ' + secs + 's' + (j.expectedMs && !j.firstTime ? ' of about ' + Math.max(1, Math.round(j.expectedMs / 1000)) + 's' : '')
+      var estimate = j.expectedMs && !j.firstTime && secs * 1000 <= j.expectedMs ? ' of about ' + Math.max(1, Math.round(j.expectedMs / 1000)) + 's' : '';
+      return label + ' \u00b7 ' + secs + 's' + estimate
         + (j.firstTime ? ' \u00b7 The first run takes several minutes, later ones seconds' : '');
     }
     function consoleHtml() {
@@ -53,6 +62,7 @@
     function renderPlay() {
       var j = S.playJob, running = !!(j && j.running), busy = S.busy === 'play' || S.busy === 'play-stop';
       var playing = !!(j && j.phase === 'run' && running);
+      var waiting = !!(j && j.waiting);
       var extra = '';
       if (S.playError) extra += '<div class="gb-callout gb-callout-danger"><div class="gb-callout-body">' + GB.esc(S.playError) + '</div></div>';
       extra += playErrorsHtml();
@@ -63,7 +73,7 @@
         editorAction: 'ue-open', editorLabel: 'Editor', editorIcon: 'gear', editorTitle: 'Open Unity',
         segments: [{ value: 'portrait', label: 'Portrait' }, { value: 'landscape', label: 'Landscape' }],
         segmentAction: 'play-orientation', selected: S.orientation || jobOrientation,
-        switchHtml: '<label class="gb-switch"><input type="checkbox" class="gb-switch-input" data-role="play-auto"' + (S.playAuto ? ' checked' : '') + '><span class="gb-switch-track"></span><span class="gb-switch-text">Keep the game ready in the background</span></label>',
+        switchHtml: '<label class="gb-switch"><input type="checkbox" class="gb-switch-input" data-role="play-auto"' + (S.playAuto ? ' checked' : '') + '><span class="gb-switch-track"></span><span class="gb-switch-text">Keep the game ready in the background</span></label><div data-role="play-scene-host"></div>',
         statusRole: 'play-status', statusText: playStatusLine(),
       });
       // Errors inside the run card, before its closing tag.
@@ -73,7 +83,7 @@
       var seen = 0;
       html = html.replace(/data-action="play-play"/g, function () {
         seen++;
-        var dis = busy || (seen === 2 && !playing);
+        var dis = seen === 1 ? (busy || waiting || playing) : (busy || !playing);
         return dis ? 'data-action="play-play" disabled' : 'data-action="play-play"';
       });
       if (busy || !running) html = html.replace(/data-action="play-stop"/, 'data-action="play-stop" disabled');
@@ -91,7 +101,7 @@
       var h = '<div class="gb-stack"><div class="gb-row gb-wrap">' + badge() + '</div>';
       if (S.state === 'starting') {
         var secs = S.startedAt ? Math.max(0, Math.floor((Date.now() - S.startedAt) / 1000)) : 0;
-        h += '<div class="gb-small gb-muted">Starting… ' + secs + 's' + (S.lastReadyMs != null ? ' · Last start: ' + Math.round(S.lastReadyMs / 1000) + 's' : '') + '</div>';
+        h += '<div class="gb-small gb-muted">Starting… ' + secs + 's' + (S.lastReadyMs != null ? ' \u00b7 Last start: ' + Math.round(S.lastReadyMs / 1000) + 's' : '') + '</div>';
       } else if (S.lastReadyMs != null) h += '<div class="gb-small gb-muted">Last start: ' + Math.round(S.lastReadyMs / 1000) + 's</div>';
       if (S.pid != null) h += '<div class="gb-small gb-muted">PID ' + GB.esc(S.pid) + '</div>';
       if (S.message) h += '<p class="gb-small">' + GB.esc(S.message) + '</p>';
@@ -108,8 +118,25 @@
       return h;
     }
     function setSlot(slot, h) { if (slot && slot._gbHtml !== h) { slot.innerHTML = h; slot._gbHtml = h; } }
+    // One persistent scene host per card: setSlot replaces the run HTML on
+    // every status change, so the mounted select is moved (not rebuilt)
+    // into the new placeholder after each run-slot redraw.
+    var sceneHost = null;
+    function placeSceneHost() {
+      if (!GB.playScene || !S.slots.run || typeof S.slots.run.querySelector !== 'function') return;
+      var ph = S.slots.run.querySelector('[data-role="play-scene-host"]');
+      if (!ph) return;
+      var fresh = !sceneHost;
+      if (fresh) {
+        sceneHost = document.createElement('div');
+        sceneHost.setAttribute('data-role', 'play-scene-host');
+      }
+      if (ph !== sceneHost && typeof ph.appendChild === 'function') ph.appendChild(sceneHost);
+      if (fresh) GB.playScene.mount(sceneHost); // after attaching: hosts outside the document are dropped
+    }
     function render() {
       setSlot(S.slots.run, renderPlay());
+      placeSceneHost();
       setSlot(S.slots.editor, renderEditor());
       setSlot(S.slots.tests, renderTests());
     }
@@ -144,7 +171,7 @@
     }
     // Play job: polled each second, only while running.
     function syncPlayPoll() {
-      var running = !!(S.playJob && S.playJob.running);
+      var running = !!(S.playJob && (S.playJob.running || S.playJob.waiting));
       if (running && !S.playTimer) S.playTimer = setInterval(function () { fetchPlayJob(); render(); }, 1000);
       if (!running && S.playTimer) { clearInterval(S.playTimer); S.playTimer = null; }
     }
@@ -269,6 +296,7 @@
         var vis = !!(state && state.view === 'unity');
         if (root !== S.root) { reset(root); render(); if (root) { fetchStatus(); fetchPlayJob(); fetchPlayAuto(); } }
         S.visible = vis; syncPoll(); render();
+        if (GB.playScene) GB.playScene.update(state);
       },
       getState: function () { return S.state; },
       getPlayJob: function () { return S.playJob; },

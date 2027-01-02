@@ -9,9 +9,15 @@
   var excludeOpen = false;
   var excludeText = null; // null = not editing
   var confirmingRemove = false;
+  var confirmingReset = false;
 
+  // Mutagen reports a damaged sync archive after a crash or a corrupt disk write.
+  function isDamaged(m) {
+    return typeof m.error === 'string' && m.error.toLowerCase().indexOf('unable to load archive') >= 0;
+  }
 
   function badgeText(m) {
+    if (isDamaged(m)) return 'History damaged';
     if (m.paused) return 'Paused';
     if (m.conflicts > 0) return m.conflicts + (m.conflicts === 1 ? ' conflict' : ' conflicts');
     if (!m.connected) return 'Connecting';
@@ -32,11 +38,12 @@
   // HTML for the active mirror only; embedded by gb-target.js in its header row.
   function html(activePath) {
     var m = activeMirror(activePath);
-    if (!m) { menuOpen = false; excludeOpen = false; confirmingRemove = false; return ''; }
+    if (!m) { menuOpen = false; excludeOpen = false; confirmingRemove = false; confirmingReset = false; return ''; }
     var name = m.name || '';
     var dis = busy ? ' disabled' : '';
     var badgeClass = 'gb-badge-neutral';
-    if (m.status === 'watching' && !m.paused && !(m.conflicts > 0)) badgeClass = 'gb-badge-ok';
+    if (isDamaged(m)) badgeClass = 'gb-badge-warn';
+    else if (m.status === 'watching' && !m.paused && !(m.conflicts > 0)) badgeClass = 'gb-badge-ok';
     else if ((m.conflicts > 0) || (typeof m.status === 'string' && m.status.indexOf('halted') === 0)) badgeClass = 'gb-badge-warn';
     var h = '';
     h += '<span class="gb-badge ' + badgeClass + '" title="' + GB.esc((m.target || '') + ':' + (m.remotePath || '')) + '">' + GB.esc(badgeText(m)) + '</span>';
@@ -57,6 +64,17 @@
         h += '<button class="gb-btn gb-btn-sm gb-btn-ghost" data-action="mirror-pause" data-name="' + GB.esc(name) + '"' + dis + '>' + GB.icon('stop') + ' Pause</button>';
       }
       h += '<button class="gb-btn gb-btn-sm gb-btn-ghost" data-action="mirror-excludes" data-name="' + GB.esc(name) + '"' + dis + '>⊘ Excludes</button>';
+      if (confirmingReset) {
+        h += '<button class="gb-btn gb-btn-sm gb-btn-danger" data-action="mirror-reset" data-name="' + GB.esc(name) + '" title="Confirm reset history"' + dis + '>Confirm reset</button>';
+      } else {
+        h += '<button class="gb-btn gb-btn-sm gb-btn-ghost" data-action="mirror-reset-ask" data-name="' + GB.esc(name) + '" title="Resync from scratch"' + dis + '>Reset history</button>';
+      }
+      if (confirmingReset) {
+        var resetWarning = m.oneWay
+          ? 'Files changed on this PC are replaced by the server copy.'
+          : 'Files that differ on both sides become conflicts.';
+        h += '<span class="gb-small gb-muted" style="flex-basis:100%">' + GB.esc(resetWarning) + '</span>';
+      }
       if (confirmingRemove) {
         h += '<button class="gb-btn gb-btn-sm gb-btn-danger" data-action="mirror-remove" data-name="' + GB.esc(name) + '" title="Confirm remove (local files are kept)"' + dis + '>Confirm remove</button>';
       } else {
@@ -144,7 +162,7 @@
     var name = btn.getAttribute('data-name') || '';
     if (action === 'mirror-menu-toggle') {
       menuOpen = !menuOpen;
-      if (!menuOpen) { excludeOpen = false; confirmingRemove = false; }
+      if (!menuOpen) { excludeOpen = false; confirmingRemove = false; confirmingReset = false; }
       notify();
       return;
     }
@@ -178,6 +196,16 @@
         if (res && res.ok) { excludeOpen = false; excludeText = null; }
         await refresh();
         return (res && res.message) || 'Saved';
+      });
+    } else if (action === 'mirror-reset-ask') {
+      confirmingReset = true;
+      notify();
+    } else if (action === 'mirror-reset') {
+      run(async function () {
+        var res = await GB.rpc('mirror.reset', { name: name }, 150000);
+        confirmingReset = false;
+        await refresh();
+        return (res && res.message) || 'Sync history reset.';
       });
     } else if (action === 'mirror-remove-ask') {
       confirmingRemove = true;

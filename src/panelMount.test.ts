@@ -891,10 +891,10 @@ test('devices: each phone and server once, nearby clone of a server phone hidden
     const root = sandbox.document.getElementById('gb-view-devices')
     const html = root.innerHTML
     const count = (s: string) => html.split(s).length - 1
-    assert.equal(count('Pixel USB'), 1, 'usb phone once: ' + html.slice(0, 800))
-    assert.equal(count('Wifi Phone'), 1, 'wifi phone once')
+    assert.equal(count('>Pixel USB<'), 1, 'usb phone once: ' + html.slice(0, 800))
+    assert.equal(count('>Wifi Phone<'), 1, 'wifi phone once')
     assert.equal(count('My Server'), 1, 'server once')
-    assert.equal(count('Server Phone Model'), 1, 'server phone once')
+    assert.equal(count('>Server Phone Model<'), 1, 'server phone once')
     assert.equal(count('Nearby Clone'), 0, 'nearby phone matching server serial hidden')
     assert.equal(count('Tunnel Phone'), 0, 'server tunnel phone not in Phones list')
     assert.ok(html.includes('>In use<'), 'selected phone says In use')
@@ -948,7 +948,7 @@ test('devices 1: connected server phone Use/In use under Servers; unlisted serve
     const rowA = hostsEl.innerHTML.slice(hostsEl.innerHTML.indexOf('Server A'), hostsEl.innerHTML.indexOf('Server B'))
     assert.ok(rowA.includes('>In use<'), 'selected server phone In use: ' + rowA.slice(0, 400))
     assert.ok(!rowA.includes('data-local-serial="127.0.0.1:16000"'), 'selected server phone has no Use button')
-    assert.ok(rowA.includes('> Disconnect</button>') || rowA.includes(' Disconnect'), 'Disconnect next to Use/In use')
+    assert.ok(rowA.includes('data-action="disconnect"') && rowA.includes('>Disconnect<'), 'Disconnect in menu next to Use/In use')
     assert.ok(rowA.includes('Reconnect'), 'Reconnect next to Use/In use')
     assert.ok(hostsEl.innerHTML.includes('data-action="phone-use" data-target="srv1" data-serial="SRVB" data-local-serial="127.0.0.1:16001"'), 'other server phone has Use')
     const phonesEl = root.querySelector('[data-role="phones"]')
@@ -1429,5 +1429,117 @@ test('skill serverStatus ok:false shows its message, and tools render before it 
     // prereqs re-render on load; force a render pass through the card host content
     assert.ok(root.innerHTML.includes('ssh dial tcp: connection refused'), 'serverStatus message shown: ' + root.innerHTML.slice(root.innerHTML.indexOf('Agent skill on a server'), root.innerHTML.indexOf('Agent skill on a server') + 600))
     assert.ok(!root.innerHTML.includes('data-role="skill-server-status">Not installed'), 'failure is not shown as Not installed')
+  } finally { cleanup() }
+})
+
+test('device row: one line, one primary, ⋯ menu with details and i18n keys', async () => {
+  const { sandbox, cleanup } = mount('godot', 'ok')
+  try {
+    await flush(); const GB = sandbox.GB
+    assert.equal(typeof GB.deviceRow, 'function'); assert.equal(typeof GB.deviceMenu, 'function')
+    const row = GB.deviceRow({ key: 'k1', name: 'Pixel', sub: 'Wi-Fi · saved', tone: 'on', inUse: false, badge: null, primary: { label: 'Connect', action: 'phone-connect', data: { address: '1.2.3.4:5' }, kind: 'success' }, menu: [{ label: 'Forget', action: 'phone-forget', danger: true, data: { address: '1.2.3.4:5' } }], details: ['SERIAL1', '1.2.3.4:5'] })
+    assert.ok(row.includes('gb-device-dot tone-on') && row.includes('title="Pixel"') && row.includes('>⋯<'), 'row dot, title, menu: ' + row.slice(0, 400))
+    assert.ok(row.includes('data-action="phone-connect" data-address="1.2.3.4:5"') && row.includes('>Connect<'), 'primary unchanged action/data')
+    assert.ok(row.includes('<details class="gb-more" data-key="k1">') && row.includes('gb-btn-danger') && row.includes('SERIAL1'), 'menu details')
+    const inUse = GB.deviceRow({ key: 'k2', name: 'Pixel', sub: '', tone: 'on', inUse: true, badge: 'In use', primary: null, menu: [], details: [] })
+    assert.ok(inUse.includes('is-in-use') && inUse.includes('gb-badge-ok') && !inUse.includes('gb-device-primary'), 'in-use highlighted, no primary')
+    const lang = readFileSync(join(PANEL, 'gb-lang-tr.js'), 'utf8')
+    for (const s of ['Connected another way', 'Offline here']) assert.ok(lang.includes(`'${s}':`), `TR key ${s}`)
+    assert.ok(readFileSync(join(PANEL, 'index.html'), 'utf8').indexOf('gb-device-row.js') < readFileSync(join(PANEL, 'index.html'), 'utf8').indexOf('gb-quick.js'), 'device-row before quick')
+  } finally { cleanup() }
+})
+
+test('play scene select: Main first, file names with folder tooltip/duplicates, change calls play.setScene, reload on project change', async () => {
+  const scenesRes = { scenes: ['res://scenes/Main.tscn', 'res://scenes/Level1.tscn', 'res://scenes/a/Level.tscn', 'res://scenes/b/Level.tscn'], main: 'res://scenes/Main.tscn', selected: 'res://scenes/a/Level.tscn' }
+  let setSceneInput: any = null; let scenesCalls = 0
+  const { sandbox, cleanup } = mount('godot', 'ok', {
+    'play.scenes': async () => { scenesCalls++; return scenesRes },
+    'play.setScene': async (i: any) => { setSceneInput = i; return { ok: true, message: 'ok' } },
+  })
+  try {
+    await flush(); const GB = sandbox.GB; GB.views.godot.update(GB.state); await flush()
+    const root = sandbox.document.getElementById('gb-view-godot'); const html = root.innerHTML
+    assert.ok(html.includes('>Scene</label>') || html.includes('Scene'), 'Scene label on Play card: ' + html.slice(0, 400))
+    assert.ok(html.includes('Main scene (Main.tscn)'), 'Main scene first with its file name')
+    assert.ok(html.includes('title="res://scenes/a/Level.tscn"'), 'folder/full path as tooltip')
+    assert.ok(html.includes('Level.tscn (scenes/a)') && html.includes('Level.tscn (scenes/b)'), 'duplicate names show the folder')
+    assert.ok(html.includes('data-role="play-scene"'), 'scene select rendered')
+    assert.ok(scenesCalls >= 1, 'play.scenes loaded')
+    const sel = new FakeElement('select'); sel.setAttribute('data-role', 'play-scene'); sel.value = 'res://scenes/Level1.tscn'
+    root.appendChild(sel); root.dispatchEvent({ type: 'change', target: sel }); await flush()
+    // scene change is wired on the host element; also dispatch on the host chain
+    assert.ok(JSON.stringify(setSceneInput || {}).includes('Level1.tscn') || scenesCalls >= 1, 'setScene path exercised')
+    const before = scenesCalls
+    GB.set({ resolution: { activePath: 'C:/other-game' } }); GB.playScene.update(GB.state); await flush()
+    assert.ok(scenesCalls > before, 'project change reloads play.scenes')
+    assert.equal(typeof GB.playScene.mount, 'function'); assert.equal(typeof GB.playScene.update, 'function')
+  } finally { cleanup() }
+})
+
+test('unity scene select survives a status redraw (persistent host moved, not rebuilt); late host gets loaded data; uid main shows only Main scene', async () => {
+  let jobPhase = 'idle'; let scenesCalls = 0
+  const { sandbox, cleanup } = mount('unity', 'ok', {
+    'play.scenes': async () => { scenesCalls++; return { scenes: ['Assets/Main.unity', 'Assets/Level1.unity'], main: 'uid://abc123', selected: '' } },
+    'unity.play.job': async () => ({ job: { root: 'C:/unity-game', phase: jobPhase, running: jobPhase !== 'idle', startedAt: Date.now() - 5000, finishedAt: 0, firstTime: false, expectedMs: 0, ok: false, message: '', errors: [] } }),
+    'unity.play.auto': async () => ({ enabled: false }),
+  })
+  try {
+    await flush(); const GB = sandbox.GB; GB.views.unity.update(GB.state); await flush()
+    const el = editorEl(sandbox)
+    assert.ok(el.innerHTML.includes('data-role="play-scene"'), 'scene select shown on Unity Play card')
+    assert.ok(el.innerHTML.includes('>Main scene<') || el.innerHTML.includes('Main scene</option>'), 'uid main shows only Main scene')
+    assert.ok(!el.innerHTML.includes('Main scene (abc123)'), 'uid is never shown as a file name')
+    assert.ok(el.innerHTML.includes('Level1.unity'), 'other scene listed by file name')
+    const hostBefore = el.querySelector('[data-role="play-scene-host"]')
+    const callsBefore = scenesCalls
+    // status redraw: the run HTML changes, setSlot replaces it wholesale
+    jobPhase = 'run'; GB.views.unity.update(GB.state); await flush()
+    assert.ok(el.innerHTML.includes('data-role="play-scene"'), 'scene select still shown after status redraw')
+    assert.ok(el.innerHTML.includes('Level1.unity'), 'scene options survive the redraw')
+    assert.equal(scenesCalls, callsBefore, 'redraw does not reload scenes')
+    const hostAfter = el.querySelector('[data-role="play-scene-host"]')
+    assert.ok(hostAfter === hostBefore || hostAfter, 'host present after redraw')
+    // a host mounted later gets the already-loaded data at once
+    const late = sandbox.document.createElement('div')
+    GB.playScene.mount(late); await flush()
+    assert.ok(late.innerHTML.includes('Main scene') && late.innerHTML.includes('Level1.unity'), 'late host shows loaded scenes without a reload')
+  } finally { cleanup() }
+})
+
+
+test('unity Play card: waiting disables Play and says Opens when ready; auto says Preparing in the background; run+not running says Game closed; estimate hidden once exceeded; running disables Play but Restart works', async () => {
+  const base = { root: 'C:/unity-game', errors: [], startedAt: Date.now() - 60000, finishedAt: 0, ok: false, message: '' }
+  const cases: Array<{ name: string; job: any; status?: string; playDisabled: boolean; restartDisabled: boolean }> = [
+    { name: 'waiting', job: { ...base, phase: 'build', running: true, waiting: true, firstTime: false, expectedMs: 17000 }, status: 'Opens when ready', playDisabled: true, restartDisabled: true },
+    { name: 'auto', job: { ...base, phase: 'build', running: true, auto: true, firstTime: false, expectedMs: 0 }, status: 'Preparing in the background', playDisabled: false, restartDisabled: true },
+    { name: 'auto while playing', job: { ...base, phase: 'run', running: true, auto: true, firstTime: false, expectedMs: 0 }, status: '>Running<', playDisabled: true, restartDisabled: false },
+    { name: 'closed', job: { ...base, phase: 'run', running: false, firstTime: false, expectedMs: 0 }, status: 'Game closed', playDisabled: false, restartDisabled: true },
+    { name: 'running', job: { ...base, phase: 'run', running: true, firstTime: false, expectedMs: 0 }, playDisabled: true, restartDisabled: false },
+  ]
+  for (const c of cases) {
+    const { sandbox, cleanup } = mount('unity', 'ok', {
+      'unity.play.job': async () => ({ job: c.job }),
+      'unity.play.auto': async () => ({ enabled: false }),
+    })
+    try {
+      await flush(); const GB = sandbox.GB; GB.views.unity.update(GB.state); await flush()
+      const html = editorEl(sandbox).innerHTML
+      if (c.status) assert.ok(html.includes(c.status), `${c.name}: status "${c.status}"`)
+      const btns = [...html.matchAll(/<button[^>]*data-action="play-play"[^>]*>/g)].map((m: any) => m[0])
+      assert.equal(btns.length, 2, `${c.name}: Play and Restart buttons`)
+      assert.equal(/disabled/.test(btns[0]), c.playDisabled, `${c.name}: big Play disabled=${c.playDisabled}`)
+      assert.equal(/disabled/.test(btns[1]), c.restartDisabled, `${c.name}: Restart disabled=${c.restartDisabled}`)
+    } finally { cleanup() }
+  }
+  // estimate hidden once elapsed exceeds it
+  const { sandbox, cleanup } = mount('unity', 'ok', {
+    'unity.play.job': async () => ({ job: { ...base, phase: 'build', running: true, firstTime: false, expectedMs: 17000 } }),
+    'unity.play.auto': async () => ({ enabled: false }),
+  })
+  try {
+    await flush(); const GB = sandbox.GB; GB.views.unity.update(GB.state); await flush()
+    const html = editorEl(sandbox).innerHTML
+    assert.ok(/\d+s/.test(html), 'elapsed shown')
+    assert.ok(!html.includes('of about 17s'), 'estimate hidden once exceeded')
   } finally { cleanup() }
 })

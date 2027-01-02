@@ -103,6 +103,9 @@ export function createDeviceHosts(deps: HostDeps) {
     backoff.set(k, { until: now() + delay, delay });
   };
   const clearBackoff = (target: string, serial: string) => backoff.delete(linkKey(target, serial));
+  const isGoodState = (state: string | null) => state === 'device' || state === 'unauthorized';
+  const disconnectId = async (id: string) => { try { await deps.adb(['disconnect', id]); } catch {} };
+  const deadSeen = new Set<string>();
   const isBackedOff = (target: string, serial: string) => (backoff.get(linkKey(target, serial))?.until ?? 0) > now();
   /** False when nothing is due: no known links, or every known link is in backoff. Unknown (never loaded) counts as due. */
   const restorePending = (): boolean => {
@@ -370,6 +373,7 @@ export function createDeviceHosts(deps: HostDeps) {
           localSerial,
         };
       }
+      if (!isGoodState(st)) await disconnectId(localSerial);
       return {
         ok: false,
         message: st === 'offline' ? 'Device stays offline. Unlock the phone and approve the USB debugging prompt if it shows, then press Reconnect. If it never shows, the server\'s adb may have lost the device: press Reconnect after replugging it.' : `Device is ${st ?? 'not listed'}`,
@@ -400,10 +404,13 @@ export function createDeviceHosts(deps: HostDeps) {
         const devices = await deps.adb(['devices']);
         let restored = false;
         for (const link of saved.links) {
-          if (isBackedOff(link.target, link.serial)) continue;
           const id = `127.0.0.1:${link.localPort}`;
           const state = parseState(devices.stdout, id);
-          if (state === 'device' || state === 'unauthorized') { clearBackoff(link.target, link.serial); continue; }
+          if (isGoodState(state)) { clearBackoff(link.target, link.serial); continue; }
+          if (isBackedOff(link.target, link.serial)) {
+            if (state !== null) await disconnectId(id);
+            continue;
+          }
           if (!(await deps.portOpen(link.localPort))) {
             deps.startTunnel(tunnelArgs(link));
             let open = false;
@@ -414,7 +421,7 @@ export function createDeviceHosts(deps: HostDeps) {
               }
               if (i < 9) await deps.delay(300);
             }
-            if (!open) { noteFailure(link.target, link.serial); continue; }
+            if (!open) { await disconnectId(id); noteFailure(link.target, link.serial); continue; }
           }
           // A USB re-enumeration on the server drops adb's forward, so the tunnel alone leads nowhere.
           if (link.forwarded) {
@@ -432,10 +439,14 @@ export function createDeviceHosts(deps: HostDeps) {
             await deps.adb(['connect', id]);
             await deps.delay(700);
             // adb connect exits 0 and says "connected" for a phone that stays offline; only its state counts.
-            if (parseState((await deps.adb(['devices'])).stdout, id) !== 'device') { noteFailure(link.target, link.serial); continue; }
+            const finalState = parseState((await deps.adb(['devices'])).stdout, id);
+            if (finalState !== 'device') {
+              if (!isGoodState(finalState)) await disconnectId(id);
+              noteFailure(link.target, link.serial); continue;
+            }
             restored = true;
             clearBackoff(link.target, link.serial);
-          } catch { noteFailure(link.target, link.serial); }
+          } catch { await disconnectId(id); noteFailure(link.target, link.serial); }
         }
         return restored;
       } finally {
@@ -446,5 +457,29 @@ export function createDeviceHosts(deps: HostDeps) {
     return p;
   };
 
-  return { list, add, remove, scan, connect, disconnect, restore, restorePending };
+  const dropDead = async (): Promise<number> => {
+    const saved = await loadSaved();
+    if (saved.links.length === 0) return 0;
+    let devices: CmdResult;
+    try { devices = await deps.adb(['devices']); } catch { return 0; }
+    let dropped = 0;
+    const nextDead = new Set<string>();
+    for (const link of saved.links) {
+      const k = linkKey(link.target, link.serial);
+      const state = parseState(devices.stdout, `127.0.0.1:${link.localPort}`);
+      if (state === null || isGoodState(state)) continue;
+      if (deadSeen.has(k)) {
+        await disconnectId(`127.0.0.1:${link.localPort}`);
+        noteFailure(link.target, link.serial);
+        dropped++;
+      } else {
+        nextDead.add(k);
+      }
+    }
+    deadSeen.clear();
+    for (const k of nextDead) deadSeen.add(k);
+    return dropped;
+  };
+
+  return { list, add, remove, scan, connect, disconnect, restore, restorePending, dropDead };
 }

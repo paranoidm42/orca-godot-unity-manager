@@ -304,6 +304,34 @@ test('remove validates name and calls terminate', async () => {
   }
 });
 
+test('reset calls sync reset then resume and validates name', async () => {
+  const { home, cleanup } = makeHome();
+  try {
+    const { exec, calls } = fakeExec(() => ({ code: 0 }));
+    const m = createMirrors(baseDeps(exec, home));
+    const bad = await m.reset('../etc');
+    assert.equal(bad.ok, false);
+    assert.equal(calls.length, 0);
+    const good = await m.reset('gb-demo-abc123');
+    assert.equal(good.ok, true);
+    assert.equal(good.message, 'Sync history reset.');
+    const idx = (verb: string) => calls.findIndex((c) => c[0] === '/x/mutagen' && c[1][0] === 'sync' && c[1][1] === verb && c[1][2] === 'gb-demo-abc123');
+    const resetIdx = idx('reset');
+    const resumeIdx = idx('resume');
+    assert.ok(resetIdx >= 0);
+    assert.ok(resumeIdx > resetIdx);
+
+    const fail = fakeExec((_file, args) => args[1] === 'reset' ? { code: 1, stderr: 'unable to load archive' } : { code: 0 });
+    const m2 = createMirrors(baseDeps(fail.exec, home));
+    const r2 = await m2.reset('gb-demo-abc123');
+    assert.equal(r2.ok, false);
+    assert.match(r2.message, /unable to load archive/);
+    assert.equal(fail.calls.some((c) => c[1][1] === 'resume'), false);
+  } finally {
+    cleanup();
+  }
+});
+
 const oneWaySession = (local: string, paused = false) => JSON.stringify([{
   name: 'gb-demo-abc123', status: 'watching', paused,
   alpha: { user: 'user', host: 'host', path: '~/games/demo', connected: true },

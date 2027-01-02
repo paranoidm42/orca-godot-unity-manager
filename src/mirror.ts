@@ -137,9 +137,12 @@ export function createMirrors(deps: {
   }
 
   const defaultRoot = path.join(home, 'GodotMirrors');
+  const localAppData = env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+  const installedDir = path.join(localAppData, 'Programs', 'mutagen');
+  const legacyDir = path.join(home, '.godot-builder', 'mutagen');
   const installHint =
     'Install Mutagen (github.com/mutagen-io/mutagen/releases) and put mutagen and mutagen-agents.tar.gz on PATH or in ' +
-    `${path.join(home, '.godot-builder', 'mutagen')}`;
+    (isWin ? installedDir : legacyDir);
 
   let resolvedMutagen: string | null | undefined = undefined;
   const resolveMutagen = (): string | null => {
@@ -151,7 +154,8 @@ export function createMirrors(deps: {
     const dirs = (env.PATH ?? env.Path ?? '').split(path.delimiter).filter(Boolean);
     const candidates: string[] = [];
     for (const dir of dirs) candidates.push(path.join(dir, exeName));
-    candidates.push(path.join(home, '.godot-builder', 'mutagen', exeName));
+    if (isWin) candidates.push(path.join(installedDir, exeName));
+    candidates.push(path.join(legacyDir, exeName));
     for (const candidate of candidates) {
       try {
         if (existsSync(candidate) && statSync(candidate).isFile()) {
@@ -554,7 +558,7 @@ export function createMirrors(deps: {
     };
   };
 
-  const runSyncCommand = async (verb: string, name: string, successMessage: string): Promise<MirrorResult> => {
+  const runSyncCommand = async (verb: string, name: string, successMessage: string, timeoutMs = 60000): Promise<MirrorResult> => {
     if (!NAME_RE.test(name)) {
       return { ok: false, message: 'Invalid mirror name' };
     }
@@ -563,7 +567,7 @@ export function createMirrors(deps: {
       return { ok: false, message: installHint };
     }
     await ensureDaemon();
-    const res = await exec(mg, ['sync', verb, name], callEnv, 60000);
+    const res = await exec(mg, ['sync', verb, name], callEnv, timeoutMs);
     if (res.code !== 0) {
       const detail = lastNonEmptyLine(res.stderr) || lastNonEmptyLine(res.stdout) || 'Command failed';
       return { ok: false, message: detail };
@@ -658,6 +662,16 @@ export function createMirrors(deps: {
   const resume = async (name: string): Promise<MirrorResult> => runSyncCommand('resume', name, 'Sync resumed');
   const remove = async (name: string): Promise<MirrorResult> =>
     runSyncCommand('terminate', name, 'Sync removed. The local folder was kept.');
+  const reset = async (name: string): Promise<MirrorResult> => {
+    const cleaned = (name ?? '').trim();
+    const cleared = await runSyncCommand('reset', cleaned, 'Sync history reset.', 150000);
+    if (!cleared.ok) return cleared;
+    const resumed = await runSyncCommand('resume', cleaned, 'Sync resumed');
+    if (!resumed.ok) {
+      return { ok: false, message: `History reset, but the sync could not be resumed: ${resumed.message}` };
+    }
+    return cleared;
+  };
 
-  return { list, add, pause, resume, remove, exclude, sync, retarget };
+  return { list, add, pause, resume, remove, exclude, sync, retarget, reset };
 }

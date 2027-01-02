@@ -129,21 +129,25 @@
       var stateText = p.state || (p.connected ? 'connected' : 'saved');
       var connected = p.connected || stateText === 'connected';
       var isSaved = p.saved === true || stateText === 'saved';
-      var actionBtn = '';
-      if (selected) actionBtn = '<span class="gb-badge gb-badge-ok">In use</span>';
-      else if (connected) actionBtn = '<button class="gb-btn gb-btn-sm gb-btn-success" data-action="phone-use" data-serial="' + GB.esc(targetSerial) + '"' + dis + '>Use</button>';
-      else if (stateText === 'unpaired') actionBtn = '<button class="gb-btn gb-btn-sm gb-btn-primary" data-action="phone-pair" data-id="' + GB.esc(p.id || '') + '"' + dis + '>Pair</button>';
-      else if (stateText === 'unauthorized') actionBtn = '';
-      else if (stateText === 'offline' && p.kind !== 'wifi') actionBtn = '';
-      else if (stateText === 'offline') actionBtn = '<button class="gb-btn gb-btn-sm gb-btn-success" data-action="phone-connect" data-address="' + GB.esc(p.address || targetSerial) + '" data-serial="' + GB.esc(targetSerial) + '" data-state="offline" data-id="' + GB.esc(p.id || '') + '"' + dis + '>Reconnect</button>';
-      else actionBtn = '<button class="gb-btn gb-btn-sm gb-btn-success" data-action="phone-connect" data-address="' + GB.esc(p.address || targetSerial) + '" data-serial="' + GB.esc(targetSerial) + '" data-state="' + GB.esc(stateText) + '" data-id="' + GB.esc(p.id || '') + '"' + dis + '>Connect</button>';
-      h += '<div class="gb-row gb-wrap gb-row-between gb-phone-row"><span><span class="gb-badge ' + (connected ? 'gb-badge-ok' : 'gb-badge-neutral') + '">' + GB.esc(stateText) + '</span> '
-        + '<span data-no-i18n>' + GB.esc(p.name || p.address || p.serial) + '</span> <span class="gb-small gb-muted">' + GB.esc(kindLabel(p)) + '</span> <span class="gb-mono gb-small gb-muted">' + GB.esc(stateText === 'unpaired' ? hostPart(p.address || p.serial || '') : (p.address || p.serial || '')) + '</span>'
-        + (stateText === 'unauthorized' ? ' <span class="gb-small">Unlock the phone and accept the USB debugging question</span>' : '')
-        + '</span>'
-        + '<span class="gb-row">' + actionBtn
-        + (isSaved ? '<button class="gb-btn gb-btn-sm gb-btn-ghost" data-action="phone-forget" data-address="' + GB.esc(p.address || targetSerial) + '"' + dis + '>Forget</button>' : '')
-        + '</span></div>';
+      var primary = null, badge = null, tone = 'off', menu = [];
+      var connData = { address: p.address || targetSerial, serial: targetSerial, state: stateText, id: p.id || '' };
+      if (selected) { badge = 'In use'; tone = 'on'; }
+      else if (connected) { tone = 'on'; primary = { label: 'Use', action: 'phone-use', kind: 'success', data: { serial: targetSerial } }; }
+      else if (stateText === 'unpaired') { tone = 'warn'; primary = { label: 'Pair', action: 'phone-pair', kind: 'primary', data: { id: p.id || '' } }; }
+      else if (stateText === 'unauthorized') { tone = 'warn'; }
+      else if (stateText === 'offline' && p.kind !== 'wifi') { tone = 'off'; }
+      else if (stateText === 'offline') { primary = { label: 'Reconnect', action: 'phone-connect', kind: 'success', data: connData }; }
+      else { primary = { label: 'Connect', action: 'phone-connect', kind: 'success', data: connData }; }
+      if (isSaved) menu.push({ label: 'Forget', action: 'phone-forget', danger: true, data: { address: p.address || targetSerial } });
+      menu.forEach(function (m) { m.disabled = !!dis; });
+      var details = [p.serial, p.address, kindLabel(p) + ' · ' + stateText].filter(Boolean);
+      if (stateText === 'unauthorized') details.push('Unlock the phone and accept the USB debugging question');
+      details = details.filter(function (v, i, a) { return a.indexOf(v) === i; });
+      var sub = kindLabel(p) + ' · ' + (stateText === 'unauthorized' ? 'Unlock the phone and accept the USB debugging question' : stateText);
+      h += GB.deviceRow({
+        key: 'phone:' + (p.id || targetSerial), name: p.name || p.address || p.serial, sub: sub, tone: tone,
+        inUse: !!selected, badge: badge, primary: primary, menu: menu, details: details, disabled: !!dis,
+      });
       if (pairStepsId && p.id === pairStepsId) h += pairStepsHtml(p);
     });
     if (savedMsg) h += '<div class="gb-hint">' + GB.esc(savedMsg) + '</div>';

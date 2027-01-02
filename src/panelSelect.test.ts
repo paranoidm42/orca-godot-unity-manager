@@ -276,3 +276,33 @@ test('last field near the bottom opens upward', () => {
   assert.equal(GB.select.isOpen(sel), true)
   assert.ok(entry.wrap.classList.contains('is-up'), 'opens upward near bottom: ' + entry.wrap.className)
 })
+
+test('over 12 options shows a search box on top and filters rows', () => {
+  const { GB, root } = build()
+  const sel = new El('select')
+  for (let i = 0; i < 15; i++) sel.append(option('v' + i, i === 3 ? 'Boss level' : 'Option ' + i, {}, i === 0))
+  sel.value = 'v0'; root.appendChild(sel); GB.select.init(root)
+  const entry = GB.select.entryFor(sel)
+  entry.button.click()
+  assert.equal(GB.select.isOpen(sel), true)
+  const box = entry.searchBox || findAll(entry.list, (e) => e.tagName === 'INPUT')[0]
+  assert.ok(box, 'search box present over 12 options')
+  assert.equal(entry.list.children[0].children[0], box, 'search box is on top of the list')
+  box.value = 'boss'; box.dispatchEvent({ type: 'input' })
+  const rows = byClass(entry.list, 'gb-selopt')
+  const visible = rows.filter((r: any) => !r.hidden)
+  assert.equal(visible.length, 1, 'only matching row stays visible')
+  assert.ok(visible[0].textContent.includes('Boss level'))
+  visible[0].click()
+  assert.equal(sel.value, 'v3', 'filtered row chooses its value')
+})
+
+test('12 or fewer options has no search box', () => {
+  const { GB, root } = build()
+  const sel = new El('select')
+  for (let i = 0; i < 12; i++) sel.append(option('v' + i, 'Option ' + i, {}, i === 0))
+  sel.value = 'v0'; root.appendChild(sel); GB.select.init(root)
+  const entry = GB.select.entryFor(sel); entry.button.click()
+  assert.equal(entry.searchBox, null, 'no search box at 12 options')
+  assert.equal(byClass(entry.list, 'gb-selopt').length, 12)
+})

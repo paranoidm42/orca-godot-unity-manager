@@ -71,8 +71,10 @@ import { artifactFileName, resolveOutputDir } from './artifactName'
 import { createImportCache, type ImportCache } from './importCache'
 import { createAutoImport, type AutoImport } from './autoImport'
 import { createUnityPlay, type UnityPlay, type PlayOrientation } from './engines/unity/unityPlay'
-import { releasePlayEditors } from './engines/unity/playCopy'
+import { createPlayScenes, type PlayScenes } from './playScenes'
+import { playCopyDir, releasePlayEditors } from './engines/unity/playCopy'
 import { createUnityAutoPrepare, type UnityAutoPrepare } from './engines/unity/autoPrepare'
+import { defaultOtherUnityRun, otherUnityRunning } from './engines/unity/otherUnity'
 import { createGodotRequirements, defaultGodotDataDir, templateGroupPresent } from './engines/godot/requirements'
 import { CANCELLABLE_WORK, CANCELLED_STDERR, cancelWork, currentWorkScope, isWorkCancelled, killAllRegisteredChildren, registerChild, wasForceKilled, runWithWorkScope } from './workScope'
 
@@ -83,6 +85,7 @@ const owned = new Map<string, { child: OwnedChildProcess; process: GameProcess; 
 let toolDetection: ToolDetection | null = null
 let saveOps: SaveOps | null = null
 let deviceHosts: ReturnType<typeof createDeviceHosts> | null = null
+let dropDeadTimer: ReturnType<typeof setInterval> | null = null
 let activeUnityBuild: ReturnType<typeof createUnityBuild> | null = null
 let autoImport: AutoImport | null = null
 let activeUnityPlay: UnityPlay | null = null
@@ -118,6 +121,39 @@ function getImportCache(orca: OrcaWorkerApi): ImportCache {
     get: (key) => orca.storage.get(key),
     set: (key, value) => orca.storage.set(key, value as Parameters<typeof orca.storage.set>[1])
   })
+}
+
+let playScenesSvc: PlayScenes | null = null
+function getPlayScenes(orca: OrcaWorkerApi): PlayScenes {
+  playScenesSvc ??= createPlayScenes({
+    listFiles: async (root, ext) => {
+      const out: string[] = []
+      const SKIP_DIRS = new Set(['addons', 'node_modules', 'library', 'temp', 'logs', 'obj', 'builds', 'build'])
+      const walk = (dir: string, rel: string) => {
+        if (out.length >= 5000) return
+        let entries: Array<{ name: string; isDirectory(): boolean; isFile(): boolean }>
+        try { entries = readdirSync(dir, { withFileTypes: true }) as unknown as typeof entries } catch { return }
+        for (const e of entries) {
+          const childRel = rel ? `${rel}/${e.name}` : e.name
+          if (e.isDirectory()) {
+            if (e.name.startsWith('.') || SKIP_DIRS.has(e.name.toLowerCase())) continue
+            walk(join(dir, e.name), childRel)
+          } else if (e.isFile() && e.name.toLowerCase().endsWith(ext.toLowerCase())) out.push(childRel)
+        }
+      }
+      // Unity scenes live only under Assets; Godot scenes anywhere in the project.
+      if (existsSync(join(root, 'project.godot'))) walk(root, '')
+      else walk(join(root, 'Assets'), 'Assets')
+      return out
+    },
+    readText: (p) => { try { return readFileSync(p, 'utf8') } catch { return null } },
+    storage: {
+      get: (key) => orca.storage.get(key),
+      set: async (key, value) => { await orca.storage.set(key, value as Parameters<typeof orca.storage.set>[1]) },
+      delete: async (key) => { await orca.storage.set(key, '' as Parameters<typeof orca.storage.set>[1]) },
+    },
+  })
+  return playScenesSvc
 }
 
 let projectTrust: ProjectTrust | null = null
@@ -1006,6 +1042,10 @@ async function startGodot(
   if (mode === 'gles3') args.push('--rendering-method', 'gl_compatibility')
   // Without this, Vulkan Play inherits a gl_compatibility project default and runs OpenGL.
   if (mode === 'vulkan') args.push('--rendering-method', 'forward_plus')
+  if (mode === 'gles3' || mode === 'vulkan') {
+    const scene = await getPlayScenes(orca).selected(root).catch(() => '')
+    if (scene) args.push(scene.startsWith('res://') ? scene : `res://${scene.replace(/\\/g, '/')}`)
+  }
   if (mode === 'editor') args.push('--editor')
   if (mode === 'import') args.push('--headless', '--editor', '--import', '--quit')
   const cache = getImportCache(orca)
@@ -1310,6 +1350,19 @@ let webJob: WebBuildJob | null = null
 
 function isUnityRoot(root: string): boolean {
   return !!root && existsSync(join(root, 'ProjectSettings', 'ProjectVersion.txt')) && !existsSync(join(root, 'project.godot'))
+}
+
+// After a reload or project switch no Unity Play has run in this worker yet, so
+// nothing watches the root. Resume background preparation only for a Unity root
+// that already has a play copy (state.json): edits made meanwhile then rebuild.
+// Never throws: a missing copy or a stopped watcher must not disturb activate.
+function resumeUnityAutoPrepare(root: string): void {
+  try {
+    const t = root?.trim()
+    if (!t || !activeUnityAutoPrepare || !isUnityRoot(t)) return
+    if (!existsSync(join(playCopyDir(t), 'state.json'))) return
+    activeUnityAutoPrepare.resume(t)
+  } catch { /* resume is best-effort background work */ }
 }
 
 async function unityWebOutputDir(orca: OrcaWorkerApi, root: string): Promise<string> {
@@ -1637,6 +1690,9 @@ async function logcat(orca: OrcaWorkerApi, enabled: boolean, serial?: string): P
   })
 }
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
+  if (dropDeadTimer) clearInterval(dropDeadTimer)
+  dropDeadTimer = setInterval(() => { void getDeviceHosts(orca).dropDead().catch(() => {}) }, 60000)
+  dropDeadTimer.unref?.()
   // Orca validates panel answers as strict JSON; undefined fields would make it reject the whole answer.
   const handle = ((name: string, fn: (input: never, context: never) => unknown) =>
     orca.panels.handle(name, async (input, context) => jsonSafe(await runWithWorkScope(name, () => fn(input as never, context as never))))) as OrcaWorkerApi['panels']['handle']
@@ -1684,6 +1740,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     if (chosen && !detected.includes(chosen)) return { ok: false, message: `This folder has no ${chosen} project.` }
     await rememberProject(orca.storage, selected, chosen ?? detected[0])
+    if ((chosen ?? detected[0]) === 'unity') resumeUnityAutoPrepare(selected)
     return { ok: true, message: selected }
   })
   handle('project.rename', async ({ path, name }) => {
@@ -1930,6 +1987,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   handle('mirror.retarget', async (input: { name: string; remotePath: string }) => mirrors.retarget(input))
   handle('mirror.pause', async (input: { name: string }) => mirrors.pause(input.name))
   handle('mirror.resume', async (input: { name: string }) => mirrors.resume(input.name))
+  handle('mirror.reset', async (input: { name: string }) => mirrors.reset(input.name))
   handle('mirror.remove', async (input: { name: string }) => mirrors.remove(input.name))
   const projectTrash = createProjectTrash({
     godotBlocker,
@@ -1984,6 +2042,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const unityPlay = createUnityPlay({
     cli: unityCli,
     storage: unityPlayStorage,
+    scenes: async (root) => {
+      const ps = getPlayScenes(orca)
+      const chosen = await ps.selected(root).catch(() => '')
+      const enabled = ps.buildScenes(root)
+      const list = chosen ? [chosen, ...enabled.filter((s) => s !== chosen)] : enabled
+      return { key: chosen || list[0] || '', list }
+    },
     launch: async (exe) => {
       const { width, height } = unityPlayWindowSize(pendingUnityPlayRoot, pendingUnityPlayOrientation)
       const args = ['-screen-fullscreen', '0', '-screen-width', String(width), '-screen-height', String(height), '-logFile', '-']
@@ -2004,16 +2069,25 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   activeUnityPlay = unityPlay
   const unityAutoPrepare = createUnityAutoPrepare({
     storage: unityPlayStorage,
-    prepare: async (root) => { pendingUnityPlayRoot = root; await unityPlay.prepare(root) },
-    isBusy: () => {
+    prepare: async (root) => {
+      pendingUnityPlayRoot = root
+      await unityPlay.prepare(root)
+      // Free the hidden Play Editor after a background prepare unless a Play is waiting on it.
+      if (!unityPlay.job()?.waiting) await releasePlayEditorsImpl().catch(() => {})
+    },
+    isBusy: async () => {
       const j = unityPlay.job()
       // Phase 'run' is ignored: a running game must not block background build-next prepares.
       if (j?.running && j.phase !== 'run') return true
-      return owned.has('godot-gles3') || owned.has('godot-vulkan') || owned.has('godot-editor')
+      if (owned.has('godot-gles3') || owned.has('godot-vulkan') || owned.has('godot-editor')) return true
+      // The agent's own Unity Editor on this 16 GB PC must never compete with a background prepare.
+      return otherUnityRunning(defaultOtherUnityRun)
     }
   })
   activeUnityAutoPrepare = unityAutoPrepare
   unityAutoPrepare.start()
+  // Detached: reloading must not wait on the active-root lookup or the copy check.
+  void activeRoot(orca).then((root) => resumeUnityAutoPrepare(root)).catch(() => {})
   handle('unity.build', async (input: { root?: string; format: 'apk' | 'aab' | 'web'; development?: boolean; versionName?: string; versionCode?: string; outputDir?: string; keystorePass?: string; keyaliasPass?: string; acceptHelper?: boolean }) => unityBuild.start(input?.root?.trim() || (await activeRoot(orca)), input))
   handle('unity.buildJob', async () => ({ job: unityBuild.job() }))
   handle('unity.buildCancel', async () => unityBuild.cancel())
@@ -2046,6 +2120,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   handle('unity.play.stop', async () => ({ ...(await unityPlay.stop()), job: await unityPlayJobWithOrientation() }))
   handle('unity.play.job', async () => ({ job: await unityPlayJobWithOrientation() }))
   handle('unity.play.auto', async (input?: { enabled?: boolean }) => ({ enabled: await unityAutoPrepare.setEnabled(input?.enabled) }))
+  handle('play.scenes', async (input?: { root?: string }) => {
+    const root = input?.root?.trim() || (await activeRoot(orca))
+    return { root, ...(await getPlayScenes(orca).list(root)) }
+  })
+  handle('play.setScene', async (input: { scene: string; root?: string }) => {
+    const root = input?.root?.trim() || (await activeRoot(orca))
+    const result = await getPlayScenes(orca).select(root, input?.scene ?? '')
+    if (result.ok && !existsSync(join(root, 'project.godot'))) activeUnityAutoPrepare?.resume(root)
+    return result
+  })
   handle('unity.helper.status', async (input?: { root?: string }) => unityBuild.helper(input?.root?.trim() || (await activeRoot(orca))))
   handle('unity.helper.remove', async (input?: { root?: string }) => unityBuild.removeHelper(input?.root?.trim() || (await activeRoot(orca))))
   handle('unity.editor.status', async (input?: { root?: string }) => unityEditor.status(input?.root?.trim() || (await activeRoot(orca))))
@@ -2084,6 +2168,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 }
 
 export async function deactivate(): Promise<void> {
+  if (dropDeadTimer) { clearInterval(dropDeadTimer); dropDeadTimer = null }
   autoImport?.stop()
   autoImport = null
   try { await activeUnityAutoPrepare?.stop() } catch {}

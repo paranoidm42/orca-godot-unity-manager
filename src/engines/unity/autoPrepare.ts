@@ -2,10 +2,10 @@ import { watch as fsWatch } from 'node:fs'
 import { join } from 'node:path'
 
 // SOLID: one responsibility - watch the last played root (injected fs.watch) and,
-// 8 s after the last change, re-prepare it when enabled and idle. No polling,
+// 60 s after the last change, re-prepare it when enabled and idle. No polling,
 // no fingerprinting, no Editor closing (the copy's OrcaPlayIdle.cs owns that).
 export const UNITY_AUTO_PREPARE_KEY = 'unityAutoPrepare'
-export const UNITY_AUTO_PREPARE_STABLE_MS = 8_000
+export const UNITY_AUTO_PREPARE_STABLE_MS = 60_000
 export const UNITY_AUTO_PREPARE_WATCH_DIRS = ['Assets', 'Packages', 'ProjectSettings'] as const
 
 export interface UnityAutoPrepareStorage {
@@ -35,6 +35,7 @@ export interface UnityAutoPrepare {
   setEnabled(enabled?: boolean): Promise<boolean>
   notePlay(root: string): void
   markActive(root: string): void
+  resume(root: string): void
   roots(): string[]
 }
 
@@ -104,6 +105,13 @@ export function createUnityAutoPrepare(deps: UnityAutoPrepareDeps): UnityAutoPre
     setEnabled,
     notePlay: (r) => { const t = r.trim(); if (t && t !== root) watchRoot(t) },
     markActive: (r) => { const t = r.trim(); if (t && t !== root) watchRoot(t) },
+    resume: (r) => {
+      const t = r.trim()
+      if (!t || stopped) return
+      if (t !== root) watchRoot(t)
+      else if (watchers.length === 0) watchRoot(t)
+      schedule()
+    },
     roots: () => (root ? [root] : []),
     start() {
       stopped = false

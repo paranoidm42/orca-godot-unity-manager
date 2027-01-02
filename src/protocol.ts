@@ -7,6 +7,8 @@ import type { UnityCompileResult, UnityConsoleResult, UnityEditorStartResult, Un
 import type { UnityPackageInspectResult, UnityPackageJob, UnityPackageOperationResult } from './engines/unity/unityPackages'
 import type { GodotRequirementsStatus, RequirementsJob } from './engines/godot/requirements'
 import type { UnityPlayJob } from './engines/unity/unityPlay'
+import type { PlayScenesInfo } from './playScenes'
+export type { PlayScenesInfo }
 export type { GodotRequirementsStatus, RequirementsJob }
 export type { UnityPackageInspectResult, UnityPackageJob, UnityPackageOperationResult }
 export type { UnityPlayJob }
@@ -245,6 +247,8 @@ declare module 'orca' {
     'save.delete': { input: { id: string }; output: SaveResult }
     'game.inspect': { output: GodotProjectState }
     'game.run': { input: { mode: 'gles3' | 'vulkan' | 'editor' | 'import' }; output: OperationResult }
+    'play.scenes': { input?: { root?: string }; output: PlayScenesInfo & { root: string } }
+    'play.setScene': { input: { scene: string; root?: string }; output: { ok: boolean; message: string } }
     'godot.autoImport': { input: { enabled?: boolean }; output: { enabled: boolean } }
     'project.trust': { input: { trusted?: boolean }; output: { state: 'ask' | 'trusted' | 'declined' } }
     'game.restartGodot': { output: OperationResult }
@@ -290,6 +294,7 @@ declare module 'orca' {
     'mirror.retarget': { input: { name: string; remotePath: string }; output: { ok: boolean; message: string } }
     'mirror.pause': { input: { name: string }; output: { ok: boolean; message: string } }
     'mirror.resume': { input: { name: string }; output: { ok: boolean; message: string } }
+    'mirror.reset': { input: { name: string }; output: { ok: boolean; message: string } }
     'mirror.remove': { input: { name: string }; output: { ok: boolean; message: string } }
     'web.inspect': { output: WebState }
     'web.build': { output: WebResult }

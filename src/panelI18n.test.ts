@@ -308,7 +308,7 @@ test('index.html loads language scripts and marks name slots', () => {
   assert.ok(html.indexOf('gb-i18n.js') < html.indexOf('gb-app.js'))
   assert.ok(html.includes('data-role="project-name" data-no-i18n'))
   assert.ok(html.includes('data-role="target" data-no-i18n'))
-  for (const f of ['gb-app.js', 'gb-home.js', 'gb-settings.js', 'gb-target.js', 'gb-quick.js', 'gb-hosts.js']) {
+  for (const f of ['gb-app.js', 'gb-home.js', 'gb-settings.js', 'gb-target.js', 'gb-device-row.js', 'gb-hosts.js']) {
     const src = readFileSync(join(PANEL, f), 'utf8')
     if (f === 'gb-settings.js') assert.ok(src.includes('data-role="language-buttons"'), f)
     else assert.ok(src.includes('data-no-i18n'), f)
@@ -340,4 +340,9 @@ test('real Turkish dict: Skipped texts and process-list blocker', () => {
   assert.equal(
     translate('Fresh Run was not started: a possible Godot process for this project (process list unavailable) is still running; close it first. No files were changed.'),
     'Temiz başlangıç başlatılmadı: bu proje için olası bir Godot işlemi (işlem listesi alınamadı) hâlâ çalışıyor; önce kapat. Hiçbir dosya değiştirilmedi.')
+})
+
+test('the version in the status bar is the manifest version', () => {
+  const { version } = JSON.parse(readFileSync(join(PANEL, '..', 'orca-plugin.json'), 'utf8'))
+  assert.ok(readFileSync(join(PANEL, 'index.html'), 'utf8').includes(`>v${version}<`))
 })

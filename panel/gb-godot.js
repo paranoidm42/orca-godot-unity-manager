@@ -92,7 +92,7 @@
             <input type="checkbox" class="gb-switch-input" data-role="auto-scan" />
             <span class="gb-switch-track"></span>
             <span class="gb-switch-text">Auto scan changed files</span>
-          </label>`
+          </label><div data-role="play-scene-host"></div>`
         })}
 
         ${GB.playKit.toolsCard(
@@ -106,6 +106,9 @@
         <div data-role="fps"></div>
       </div>
     `;
+
+    const sceneHost = root.querySelector('[data-role="play-scene-host"]');
+    if (sceneHost && GB.playScene) GB.playScene.mount(sceneHost);
 
     void autoScan({});
 
@@ -192,6 +195,7 @@
     const root = GB.state.root || document.querySelector('#gb-view-godot');
     if (!root) return;
 
+    if (GB.playScene) GB.playScene.update(state);
     const busy = !!state.busy;
     const processes = state.processes || [];
     const glesRunning = processes.some((process) => process.id === 'godot-gles3' && process.status === 'running');

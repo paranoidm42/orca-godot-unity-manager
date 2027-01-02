@@ -42,7 +42,7 @@ public static class OrcaPlayIdle
         var copyDir = project != null ? project.Parent : null;
         if (copyDir == null) return;
         var keepalive = Path.Combine(copyDir.FullName, "keepalive");
-        var stale = !File.Exists(keepalive) || (DateTime.UtcNow - File.GetLastWriteTimeUtc(keepalive)).TotalMinutes > 10;
+        var stale = !File.Exists(keepalive) || (DateTime.UtcNow - File.GetLastWriteTimeUtc(keepalive)).TotalMinutes > 3;
         if (stale) EditorApplication.Exit(0);
     }
 }

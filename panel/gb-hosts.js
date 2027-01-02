@@ -18,27 +18,45 @@
     (links || []).forEach(function (l) { if (l && l.localPort != null) set['127.0.0.1:' + l.localPort] = true; });
     return set;
   }
+  function connectedElsewhere(hst, serial) {
+    var found = false;
+    (links || []).forEach(function (l) { if (l && l.target !== hst && l.serial === serial) found = true; });
+    if (found) return true;
+    Object.keys(scans).forEach(function (t) { if (t !== hst) (scans[t] || []).forEach(function (d) { if (d && d.serial === serial && d.localSerial) found = true; }); });
+    return found;
+  }
   function phoneRow(hst, dev, dis) {
-    var h = '<div class="gb-row gb-wrap gb-phone-row"><div class="gb-grow"><div data-no-i18n>' + GB.esc(dev.model || dev.serial) + '</div>';
-    h += '<div class="gb-small gb-muted">' + GB.esc(dev.serial) + (dev.state ? ' · ' + GB.esc(dev.state) : '') + '</div></div>';
+    var disabled = !!dis;
+    var details = [dev.serial, dev.address || dev.localSerial || dev.serial].filter(function (v, i, a) { return v && a.indexOf(v) === i; });
+    var menu = [], primary = null, badge = '', tone = 'off', sub = dev.state || '', inUse = false;
     if (dev.localSerial) {
       var selected = GB.state && GB.state.androidSerial === dev.localSerial;
-      h += dev.localState === 'device'
-        ? '<span class="gb-badge gb-badge-ok">' + GB.esc(dev.localSerial) + '</span>'
-        : '<span class="gb-badge">Offline here</span>';
       if (dev.localState === 'device') {
-        h += selected
-          ? '<span class="gb-badge gb-badge-ok">In use</span>'
-          : '<button class="gb-btn gb-btn-sm gb-btn-success" data-action="phone-use" data-target="' + GB.esc(hst) + '" data-serial="' + GB.esc(dev.serial) + '" data-local-serial="' + GB.esc(dev.localSerial) + '"' + dis + '>' + GB.icon('link') + ' Use</button>';
+        tone = 'on'; sub = 'Server · connected';
+        if (selected) { inUse = true; badge = 'In use'; }
+        else primary = { label: 'Use', action: 'phone-use', kind: 'success', data: { target: hst, serial: dev.serial, 'local-serial': dev.localSerial } };
+      } else {
+        tone = 'warn'; sub = 'Server · offline';
+        primary = { label: 'Reconnect', action: 'reconnect', kind: 'ghost', data: { target: hst, serial: dev.serial } };
       }
-      h += '<button class="gb-btn gb-btn-sm gb-btn-ghost" data-action="disconnect" data-target="' + GB.esc(hst) + '" data-serial="' + GB.esc(dev.serial) + '"' + dis + '>' + GB.icon('stop') + ' Disconnect</button>';
-      h += '<button class="gb-btn gb-btn-sm gb-btn-ghost" data-action="reconnect" data-target="' + GB.esc(hst) + '" data-serial="' + GB.esc(dev.serial) + '"' + dis + '>' + GB.icon('refresh') + ' Reconnect</button>';
+      menu.push({ label: 'Disconnect', action: 'disconnect', data: { target: hst, serial: dev.serial } });
+      if (!primary || primary.action !== 'reconnect') menu.push({ label: 'Reconnect', action: 'reconnect', data: { target: hst, serial: dev.serial } });
+    } else if (connectedElsewhere(hst, dev.serial)) {
+      tone = 'off'; sub = 'Connected another way';
+      menu.push({ label: 'Connect', action: 'connect', data: { target: hst, serial: dev.serial } });
     } else if (dev.state === 'device') {
-      h += '<button class="gb-btn gb-btn-sm gb-btn-success" data-action="connect" data-target="' + GB.esc(hst) + '" data-serial="' + GB.esc(dev.serial) + '"' + dis + '>' + GB.icon('link') + ' Connect</button>';
+      sub = 'Not connected';
+      primary = { label: 'Connect', action: 'connect', kind: 'success', data: { target: hst, serial: dev.serial } };
     } else if (dev.state) {
-      h += '<span class="gb-badge gb-badge-warn">' + GB.esc(dev.state) + '</span>';
+      tone = 'warn'; badge = dev.state;
+      if (dev.state === 'offline') menu.push({ label: 'Reconnect', action: 'reconnect', data: { target: hst, serial: dev.serial } });
+      else if (dev.state === 'device') menu.push({ label: 'Connect', action: 'connect', data: { target: hst, serial: dev.serial } });
     }
-    return h + '</div>';
+    menu.forEach(function (m) { m.disabled = disabled; });
+    return GB.deviceRow({
+      key: 'host:' + hst + ':' + dev.serial, name: String(dev.model || dev.serial).replace(/_/g, ' '), sub: sub, tone: tone,
+      inUse: inUse, badge: badge || null, primary: primary, menu: menu, details: details, disabled: disabled,
+    });
   }
   function renderList() {
     if (!rootEl) return;
@@ -51,20 +69,28 @@
     if (!hosts.length) h += '<div class="gb-hint">No servers yet. Add one below.</div>';
     hosts.forEach(function (hst) {
       var scan = scans[hst] || null;
-      var seen = {};
-      h += '<div class="gb-row gb-wrap" style="margin-top:12px"><div class="gb-grow"><strong data-no-i18n>' + GB.esc(displayName(hst)) + '</strong></div>';
-      h += '<button class="gb-btn gb-btn-sm gb-btn-ghost" data-action="scan" data-target="' + GB.esc(hst) + '"' + dis + '>' + GB.icon('refresh') + ' Scan</button>';
-      h += '<button class="gb-btn gb-btn-sm gb-btn-danger" data-action="remove" data-target="' + GB.esc(hst) + '"' + dis + '>' + GB.icon('trash') + ' Remove</button></div>';
+      var seen = {}, rows = '';
       (links || []).filter(function (l) { return l && l.target === hst; }).forEach(function (l) {
         if (!l.serial || (scan || []).some(function (d) { return d.serial === l.serial; })) return;
         seen[l.serial] = true;
-        h += phoneRow(hst, { serial: l.serial, localSerial: '127.0.0.1:' + l.localPort, localState: 'device' }, dis);
+        rows += phoneRow(hst, { serial: l.serial, localSerial: '127.0.0.1:' + l.localPort, localState: 'device' }, dis);
       });
       (scan || []).forEach(function (dev) {
         if (!dev || !dev.serial || seen[dev.serial]) return;
         seen[dev.serial] = true;
-        h += phoneRow(hst, dev, dis);
+        rows += phoneRow(hst, dev, dis);
       });
+      var count = Object.keys(seen).length;
+      h += '<div class="gb-row gb-server-head"><div class="gb-grow"><strong data-no-i18n>' + GB.esc(displayName(hst)) + '</strong> <span class="gb-small gb-muted">(' + count + ')</span></div>';
+      h += GB.deviceMenu({
+        key: 'server:' + hst, label: 'More',
+        items: [
+          { label: 'Scan', action: 'scan', data: { target: hst }, disabled: !!dis },
+          { label: 'Remove', action: 'remove', danger: true, data: { target: hst }, disabled: !!dis },
+        ],
+        details: [hst],
+      });
+      h += '</div>' + rows;
     });
     GB.setHtml(listEl, h);
   }

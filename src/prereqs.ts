@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { type Exec, defaultExec } from './mirror.ts';
+import { addToUserPath } from './userPath.ts';
 import { defaultGodotDataDir, editorToolPaths } from './engines/godot/requirements.ts';
 import type { PrereqGroup } from './protocol.ts';
 export type { PrereqGroup }
@@ -114,9 +115,11 @@ export function createPrereqs(deps: PrereqDeps): {
     return nonWinHint(id);
   };
 
-  const mutagenDir = join(home, '.godot-builder', 'mutagen');
+  const localAppData = env.LOCALAPPDATA || join(home, 'AppData', 'Local');
+  const mutagenDir = isWin ? join(localAppData, 'Programs', 'mutagen') : join(home, '.godot-builder', 'mutagen');
   const mutagenExe = join(mutagenDir, exeName);
   const mutagenAgents = join(mutagenDir, 'mutagen-agents.tar.gz');
+  const legacyMutagenDir = join(home, '.godot-builder', 'mutagen');
 
   const checkGit = async (): Promise<{ installed: boolean; detail: string }> => {
     try {
@@ -153,15 +156,18 @@ export function createPrereqs(deps: PrereqDeps): {
 
   const checkMutagen = async (): Promise<{ installed: boolean; detail: string }> => {
     try {
-      if (exists(mutagenExe) && exists(mutagenAgents)) {
-        return { installed: true, detail: mutagenExe };
-      }
       try {
         const r = await exec(exeName, ['--version'], env, 15000);
         if (r.code === 0) {
           return { installed: true, detail: r.stdout.trim() };
         }
       } catch {}
+      if (exists(mutagenExe) && exists(mutagenAgents)) {
+        return { installed: true, detail: mutagenExe };
+      }
+      if (isWin && exists(join(legacyMutagenDir, exeName)) && exists(join(legacyMutagenDir, 'mutagen-agents.tar.gz'))) {
+        return { installed: false, detail: 'Press Install to use mutagen in PowerShell' };
+      }
       return { installed: false, detail: '' };
     } catch {
       return { installed: false, detail: '' };
@@ -266,6 +272,10 @@ export function createPrereqs(deps: PrereqDeps): {
 
   const installMutagen = async (): Promise<{ ok: boolean; message: string }> => {
     try {
+      const pathResult = await addToUserPath(exec, env, mutagenDir);
+      if (!pathResult.ok) {
+        return { ok: false, message: `Could not add Mutagen to your PATH: ${pathResult.message}` };
+      }
       try {
         mkdirSync(mutagenDir, { recursive: true });
       } catch {}

@@ -42,10 +42,27 @@ test('autoPrepare: watches Assets/Packages/ProjectSettings recursively on the la
   deepEqual(auto.roots(), ['C:\\g2'])
 })
 
-test('autoPrepare: prepares 8s after the last event, each event resets the timer', async () => {
+test('autoPrepare: resume watches a fresh root (reload/switch) and schedules one prepare for edits made meanwhile', async () => {
+  const { auto, prepared, watched, fireTimer, hasTimer, timerMs } = setup()
+  auto.resume('C:\\g')
+  deepEqual(watched.map((w) => w.dir), ['C:\\g\\Assets', 'C:\\g\\Packages', 'C:\\g\\ProjectSettings'])
+  equal(hasTimer(), true, 'one prepare scheduled without any fs event')
+  equal(timerMs(), UNITY_AUTO_PREPARE_STABLE_MS)
+  await fireTimer()
+  deepEqual(prepared, ['C:\\g'])
+  equal(hasTimer(), false, 'no polling timer left behind')
+  auto.resume('C:\\g2')
+  equal(watched.length, 6)
+  await fireTimer()
+  deepEqual(prepared, ['C:\\g', 'C:\\g2'])
+  auto.resume('  ')
+  equal(hasTimer(), false, 'blank root is a no-op')
+})
+
+test('autoPrepare: prepares 60s after the last event, each event resets the timer', async () => {
   const { auto, prepared, listeners, fireTimer, hasTimer, timerMs } = setup()
   auto.notePlay('C:\\g')
-  listeners[0](); equal(timerMs(), UNITY_AUTO_PREPARE_STABLE_MS); equal(UNITY_AUTO_PREPARE_STABLE_MS, 8_000)
+  listeners[0](); equal(timerMs(), UNITY_AUTO_PREPARE_STABLE_MS); equal(UNITY_AUTO_PREPARE_STABLE_MS, 60_000)
   listeners[1](); listeners[2]() // burst resets the same single timer
   equal(hasTimer(), true)
   await fireTimer()
