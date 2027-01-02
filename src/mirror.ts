@@ -15,6 +15,12 @@ export type MirrorResult = { ok: boolean; message: string };
 
 const CAP = 1024 * 1024;
 const NAME_RE = /^gb-[a-z0-9-]+$/;
+const DAMAGED_ARCHIVE_NEEDLE = 'unable to load archive';
+const AUTO_PAUSED_DAMAGED_ERROR = 'unable to load archive: sync paused automatically. Press Reset history.';
+
+function isDamagedArchiveError(error: string): boolean {
+  return error.toLowerCase().includes(DAMAGED_ARCHIVE_NEEDLE);
+}
 
 export const DEFAULT_IGNORES = ['.godot/', '.game-ops-backups/', '/build/', '/android/build/'];
 export const UNITY_IGNORES = ['Library/', 'Temp/', 'Logs/', 'obj/', 'UserSettings/'];
@@ -423,13 +429,17 @@ export function createMirrors(deps: {
     return { ok: true, message: opts.successMessage };
   };
 
-  const listSessions = async (): Promise<{ mirrors: MirrorInfo[]; message: string; ok: boolean }> => {
+  const autoPausedDamaged = new Set<string>();
+  const decorateMirror = (m: MirrorInfo): MirrorInfo =>
+    m.paused && autoPausedDamaged.has(m.name) ? { ...m, error: AUTO_PAUSED_DAMAGED_ERROR } : m;
+
+  const listSessions = async (execEnv: NodeJS.ProcessEnv = callEnv): Promise<{ mirrors: MirrorInfo[]; message: string; ok: boolean }> => {
     const mg = resolveMutagen();
     if (!mg) return { mirrors: [], message: '', ok: false };
     const res = await exec(
       mg,
       ['sync', 'list', '--label-selector', 'godot-builder=1', '--template', '{{json .}}'],
-      callEnv,
+      execEnv,
       30000,
     );
     if (res.code !== 0) {
@@ -438,7 +448,7 @@ export function createMirrors(deps: {
     }
     try {
       const sessions = parseSessions(res.stdout);
-      return { mirrors: sessions.map(mapSession), message: '', ok: true };
+      return { mirrors: sessions.map((s) => decorateMirror(mapSession(s))), message: '', ok: true };
     } catch {
       const fallback = lastNonEmptyLine(res.stderr) || 'Could not read mirrors';
       return { mirrors: [], message: fallback, ok: false };
@@ -657,11 +667,36 @@ export function createMirrors(deps: {
     });
   };
 
+  const pauseDamaged = async (): Promise<string[]> => {
+    const mg = resolveMutagen();
+    if (!mg) return [];
+    const noAutostartEnv: NodeJS.ProcessEnv = { ...callEnv, MUTAGEN_DISABLE_AUTOSTART: '1' };
+    const listed = await listSessions(noAutostartEnv);
+    if (!listed.ok) return [];
+    const paused: string[] = [];
+    for (const m of listed.mirrors) {
+      if (m.paused || !isDamagedArchiveError(m.error) || !NAME_RE.test(m.name)) continue;
+      const res = await exec(mg, ['sync', 'pause', m.name], noAutostartEnv, 60000);
+      if (res.code === 0) {
+        autoPausedDamaged.add(m.name);
+        paused.push(m.name);
+      }
+    }
+    return paused;
+  };
+
   const sync = async (name: string): Promise<MirrorResult> => runSyncCommand('flush', name, 'Sync flushed');
   const pause = async (name: string): Promise<MirrorResult> => runSyncCommand('pause', name, 'Sync paused');
-  const resume = async (name: string): Promise<MirrorResult> => runSyncCommand('resume', name, 'Sync resumed');
-  const remove = async (name: string): Promise<MirrorResult> =>
-    runSyncCommand('terminate', name, 'Sync removed. The local folder was kept.');
+  const resume = async (name: string): Promise<MirrorResult> => {
+    const res = await runSyncCommand('resume', name, 'Sync resumed');
+    if (res.ok) autoPausedDamaged.delete(name);
+    return res;
+  };
+  const remove = async (name: string): Promise<MirrorResult> => {
+    const res = await runSyncCommand('terminate', name, 'Sync removed. The local folder was kept.');
+    if (res.ok) autoPausedDamaged.delete(name);
+    return res;
+  };
   const reset = async (name: string): Promise<MirrorResult> => {
     const cleaned = (name ?? '').trim();
     const cleared = await runSyncCommand('reset', cleaned, 'Sync history reset.', 150000);
@@ -670,8 +705,9 @@ export function createMirrors(deps: {
     if (!resumed.ok) {
       return { ok: false, message: `History reset, but the sync could not be resumed: ${resumed.message}` };
     }
+    autoPausedDamaged.delete(cleaned);
     return cleared;
   };
 
-  return { list, add, pause, resume, remove, exclude, sync, retarget, reset };
+  return { list, add, pause, resume, remove, exclude, sync, retarget, reset, pauseDamaged };
 }

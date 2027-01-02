@@ -1690,9 +1690,6 @@ async function logcat(orca: OrcaWorkerApi, enabled: boolean, serial?: string): P
   })
 }
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
-  if (dropDeadTimer) clearInterval(dropDeadTimer)
-  dropDeadTimer = setInterval(() => { void getDeviceHosts(orca).dropDead().catch(() => {}) }, 60000)
-  dropDeadTimer.unref?.()
   // Orca validates panel answers as strict JSON; undefined fields would make it reject the whole answer.
   const handle = ((name: string, fn: (input: never, context: never) => unknown) =>
     orca.panels.handle(name, async (input, context) => jsonSafe(await runWithWorkScope(name, () => fn(input as never, context as never))))) as OrcaWorkerApi['panels']['handle']
@@ -1973,6 +1970,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   handle('hosts.disconnect', async (input?: { target?: string; serial?: string }) => getDeviceHosts(orca).disconnect(input?.target ?? '', input?.serial ?? ''))
   handle('hosts.restore', async () => ({ restored: await getDeviceHosts(orca).restore() }))
   const mirrors = createMirrors({ env: childEnv() })
+  if (dropDeadTimer) clearInterval(dropDeadTimer)
+  dropDeadTimer = setInterval(() => {
+    void getDeviceHosts(orca).dropDead().catch(() => {})
+    void mirrors.pauseDamaged().catch(() => {})
+  }, 60000)
+  dropDeadTimer.unref?.()
   // run() registers children in the work scope, so work.cancel can kill server.connect ssh children.
   const serverSsh = createServerSsh({ env: childEnv(), exec: (file, args, env, timeoutMs) => run(file, args, undefined, timeoutMs, undefined, env) })
   const gitRepo = createGitRepo({ list: () => mirrors.list(), exec: defaultExec, env: childEnv() })

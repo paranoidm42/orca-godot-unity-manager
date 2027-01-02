@@ -6,13 +6,13 @@ import path from 'node:path';
 import { createMirrors, type Exec } from './mirror.ts';
 import { windowsProjectCheck } from './mirrorWindows.ts';
 
-type Call = [file: string, args: string[], timeoutMs: number, detached: boolean];
+type Call = [file: string, args: string[], timeoutMs: number, detached: boolean, env: NodeJS.ProcessEnv];
 
-function fakeExec(handler: (file: string, args: string[]) => { code: number; stdout?: string; stderr?: string }) {
+function fakeExec(handler: (file: string, args: string[], env: NodeJS.ProcessEnv) => { code: number; stdout?: string; stderr?: string }) {
   const calls: Call[] = [];
-  const exec: Exec = async (file, args, _env, timeoutMs, detached) => {
-    calls.push([file, args, timeoutMs, !!detached]);
-    const r = handler(file, args);
+  const exec: Exec = async (file, args, env, timeoutMs, detached) => {
+    calls.push([file, args, timeoutMs, !!detached, env]);
+    const r = handler(file, args, env);
     return { code: r.code, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
   };
   return { exec, calls };
@@ -327,6 +327,114 @@ test('reset calls sync reset then resume and validates name', async () => {
     assert.equal(r2.ok, false);
     assert.match(r2.message, /unable to load archive/);
     assert.equal(fail.calls.some((c) => c[1][1] === 'resume'), false);
+  } finally {
+    cleanup();
+  }
+});
+
+test('pauseDamaged pauses damaged mirrors without daemon autostart, shows error while paused, and forgets on resume/reset/remove', async () => {
+  const { home, cleanup } = makeHome();
+  try {
+    const local = path.join(home, 'GodotMirrors', 'demo');
+    let pausedMap: Record<string, boolean> = {
+      'gb-damaged-a': false,
+      'gb-damaged-b': false,
+      'gb-damaged-c': false,
+      'gb-already-paused': true,
+      'gb-other-error': false,
+    };
+    let errorMap: Record<string, string> = {
+      'gb-damaged-a': 'unable to load archive: unexpected EOF',
+      'gb-damaged-b': 'Unable to Load Archive: corrupt header',
+      'gb-damaged-c': 'unable to load archive',
+      'gb-already-paused': 'unable to load archive',
+      'gb-other-error': 'connection refused',
+    };
+    let failResume = false;
+    let failReset = false;
+    let failRemove = false;
+
+    const currentSessions = () =>
+      JSON.stringify(
+        Object.keys(pausedMap).map((name) => ({
+          name,
+          status: pausedMap[name] ? 'paused' : 'watching',
+          paused: pausedMap[name],
+          lastError: pausedMap[name] ? '' : errorMap[name],
+          alpha: { path: local, connected: true },
+          beta: { user: 'user', host: 'host', path: '~/games/demo', connected: true },
+        })),
+      );
+
+    const { exec, calls } = fakeExec((_file, args) => {
+      if (args[0] === 'sync' && args[1] === 'list') return { code: 0, stdout: currentSessions() };
+      if (args[0] === 'sync' && args[1] === 'pause') {
+        pausedMap[args[2]] = true;
+        return { code: 0 };
+      }
+      if (args[0] === 'sync' && args[1] === 'resume') {
+        if (failResume) return { code: 1, stderr: 'resume failed' };
+        return { code: 0 };
+      }
+      if (args[0] === 'sync' && args[1] === 'reset') {
+        if (failReset) return { code: 1, stderr: 'reset failed' };
+        return { code: 0 };
+      }
+      if (args[0] === 'sync' && args[1] === 'terminate') {
+        if (failRemove) return { code: 1, stderr: 'remove failed' };
+        return { code: 0 };
+      }
+      return { code: 0 };
+    });
+
+    const m = createMirrors(baseDeps(exec, home));
+    const paused = await m.pauseDamaged();
+    assert.deepEqual(paused, ['gb-damaged-a', 'gb-damaged-b', 'gb-damaged-c']);
+
+    // No ensureDaemon (daemon start) and MUTAGEN_DISABLE_AUTOSTART=1 on list/pause.
+    assert.equal(calls.some((c) => c[1][0] === 'daemon' && c[1][1] === 'start'), false);
+    const listCall = calls.find((c) => c[1][0] === 'sync' && c[1][1] === 'list');
+    assert.equal(listCall?.[4].MUTAGEN_DISABLE_AUTOSTART, '1');
+    const pauseCalls = calls.filter((c) => c[1][0] === 'sync' && c[1][1] === 'pause');
+    assert.deepEqual(pauseCalls.map((c) => c[1][2]), ['gb-damaged-a', 'gb-damaged-b', 'gb-damaged-c']);
+    for (const c of pauseCalls) assert.equal(c[4].MUTAGEN_DISABLE_AUTOSTART, '1');
+
+    // While paused, listings show the auto-paused error for remembered mirrors only.
+    const expectedErr = 'unable to load archive: sync paused automatically. Press Reset history.';
+    const listed1 = await m.list();
+    const errOf = (res: Awaited<ReturnType<typeof m.list>>, name: string) =>
+      res.mirrors.find((x) => x.name === name)?.error;
+    assert.equal(errOf(listed1, 'gb-damaged-a'), expectedErr);
+    assert.equal(errOf(listed1, 'gb-damaged-b'), expectedErr);
+    assert.equal(errOf(listed1, 'gb-damaged-c'), expectedErr);
+    assert.equal(errOf(listed1, 'gb-already-paused'), '');
+    assert.equal(errOf(listed1, 'gb-other-error'), 'connection refused');
+
+    // Failed resume/reset/remove do not forget.
+    failResume = true;
+    assert.equal((await m.resume('gb-damaged-a')).ok, false);
+    failResume = false;
+    failReset = true;
+    assert.equal((await m.reset('gb-damaged-b')).ok, false);
+    failReset = false;
+    failRemove = true;
+    assert.equal((await m.remove('gb-damaged-c')).ok, false);
+    failRemove = false;
+
+    const listedAfterFail = await m.list();
+    assert.equal(errOf(listedAfterFail, 'gb-damaged-a'), expectedErr);
+    assert.equal(errOf(listedAfterFail, 'gb-damaged-b'), expectedErr);
+    assert.equal(errOf(listedAfterFail, 'gb-damaged-c'), expectedErr);
+
+    // Successful resume, reset, remove forget each mirror.
+    assert.equal((await m.resume('gb-damaged-a')).ok, true);
+    assert.equal((await m.reset('gb-damaged-b')).ok, true);
+    assert.equal((await m.remove('gb-damaged-c')).ok, true);
+
+    const listedAfterOk = await m.list();
+    assert.equal(errOf(listedAfterOk, 'gb-damaged-a'), '');
+    assert.equal(errOf(listedAfterOk, 'gb-damaged-b'), '');
+    assert.equal(errOf(listedAfterOk, 'gb-damaged-c'), '');
   } finally {
     cleanup();
   }

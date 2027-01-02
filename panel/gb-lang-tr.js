@@ -419,6 +419,7 @@
       'Switch': 'Geç',
       'Switching keeps uncommitted changes; git refuses if they would be overwritten.': 'Geçiş, commit edilmemiş değişiklikleri korur; üzerine yazılacaksa git reddeder.',
       'Sync history reset.': 'Eşitleme geçmişi sıfırlandı.',
+      'unable to load archive: sync paused automatically. Press Reset history.': 'arşiv yüklenemedi: eşitleme otomatik olarak duraklatıldı. Geçmişi sıfırla’ya bas.',
       'Sync mode': 'Eşitleme modu',
       'Sync now': 'Şimdi eşitle',
       'Test suite': 'Test grubu',

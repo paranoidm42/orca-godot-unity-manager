@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "remote-ops",
   "name": "Godot/Unity Manager",
-  "version": "0.4.5",
+  "version": "0.4.6",
   "description": "Local Godot and Unity development, Web build with a local test server, and optional Android build/device workflows.",
   "engines": {
     "orca": ">=1.4.247"
